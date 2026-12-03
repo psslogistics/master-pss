@@ -16,6 +16,19 @@ function csvRows(text: string): string[][] {
 
 function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[] | null {
   const zones = zonesFor(accountCode);
+  // The supplied XLSX cards use numeric row/column indexes (0..15) rather
+  // than repeating the zone labels. Those indexes follow the standard B2B
+  // zone order used by the pricing engine.
+  const indexedHeader = rows.findIndex((row) => zones.length === STANDARD_ZONES.length && row.length >= zones.length + 1 && !String(row[0] ?? "").trim() && row.slice(1, zones.length + 1).every((cell, index) => String(cell).trim() === String(index)));
+  if (indexedHeader >= 0) {
+    const matrixRows = rows.slice(indexedHeader + 1, indexedHeader + 1 + zones.length);
+    if (matrixRows.length !== zones.length || !matrixRows.every((row, index) => String(row[0]).trim() === String(index) && row.length >= zones.length + 1)) return null;
+    const indexedMatrix = zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => {
+      const value = Number(matrixRows[rowIndex][columnIndex + 1]);
+      return { origin_zone: origin, destination_zone: destination, rate_per_kg: value };
+    }));
+    return indexedMatrix.every((row) => Number.isFinite(row.rate_per_kg) && row.rate_per_kg >= 0) ? indexedMatrix : null;
+  }
   const headerIndex = rows.findIndex((row) => zones.filter((zone) => row.some((cell) => cell.trim() === zone)).length >= Math.min(3, zones.length));
   if (headerIndex < 0) return null;
   const header = rows[headerIndex];

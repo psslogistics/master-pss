@@ -34,6 +34,16 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
       rate_per_kg: Number(orderedRows[rowIndex][columnIndex + 1]),
     })));
   }
+  const labelledRows = zones.length === STANDARD_ZONES.length
+    ? zones.map((zone) => rows.find((row) => String(row[0] ?? "").trim() === zone && row.length >= zones.length + 1 && row.slice(1, zones.length + 1).every((cell) => Number.isFinite(Number(String(cell ?? "").trim())) && Number(String(cell ?? "").trim()) >= 0)))
+    : [];
+  if (labelledRows.length === zones.length && labelledRows.every(Boolean)) {
+    return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
+      origin_zone: origin,
+      destination_zone: destination,
+      rate_per_kg: Number(labelledRows[rowIndex]![columnIndex + 1]),
+    })));
+  }
   // The supplied XLSX cards use numeric row/column indexes (0..15) rather
   // than repeating the zone labels. Those indexes follow the standard B2B
   // zone order used by the pricing engine.

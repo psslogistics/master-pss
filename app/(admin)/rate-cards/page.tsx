@@ -7,6 +7,7 @@ import { pssApi } from "@/lib/pss-api";
 
 type AccountCode = string;
 type RateCard = { id: string; client_id: string; account_code: AccountCode; original_filename: string; byte_size: number; updated_at: string; normalization_status?: "normalized" | "manual_review" | "failed"; client_accounts?: { legal_name?: string; client_code?: string } | { legal_name?: string; client_code?: string }[] };
+type RateCardPreview = { filename: string; accountCode: string; laneCount: number; zeroLanes: string[]; rows: Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> };
 type ProviderAccount = { id: string; provider: string; account_name: string; status?: string; enabled?: boolean; policy_exists?: boolean; explicitly_configured?: boolean };
 
 export default function RateCardsPage() {
@@ -19,6 +20,7 @@ export default function RateCardsPage() {
   const [file, setFile] = useState<File | null>(null);
   const [notice, setNotice] = useState("");
   const [saving, setSaving] = useState(false);
+  const [preview, setPreview] = useState<RateCardPreview | null>(null);
 
   const load = async () => {
     const response = await fetch("/api/admin/rate-cards");
@@ -36,16 +38,27 @@ export default function RateCardsPage() {
     return () => { cancelled = true; };
   }, [clientId]);
 
-  const upload = async () => {
-    if (!clientId || !file) return;
+  const upload = async (validateOnly: boolean) => {
+    if (!clientId || !file || saving || (!validateOnly && (!preview || preview.zeroLanes.length))) return;
     setSaving(true); setNotice("");
-    const form = new FormData(); form.set("clientId", clientId); form.set("accountCode", accountCode); form.set("file", file);
-    const response = await fetch("/api/admin/rate-cards", { method: "POST", body: form });
-    const result = await response.json() as { error?: string };
-    setSaving(false);
-    if (!response.ok) { setNotice(result.error ?? "Unable to upload rate card."); return; }
-    setFile(null); if (fileInputRef.current) fileInputRef.current.value = "";
-    setNotice(`Rate card saved for ${accountCode === "other" ? "the standard fallback" : `Delhivery account ${accountCode}`}.`); await load();
+    if (validateOnly) setPreview(null);
+    try {
+      const form = new FormData(); form.set("clientId", clientId); form.set("accountCode", accountCode); form.set("file", file);
+      if (validateOnly) form.set("validateOnly", "true");
+      const response = await fetch("/api/admin/rate-cards", { method: "POST", body: form });
+      const result = await response.json() as { preview?: RateCardPreview; error?: string };
+      if (!response.ok) { setNotice(result.error ?? "Unable to process rate card."); return; }
+      if (validateOnly) {
+        if (!result.preview) { setNotice("No matrix preview was returned."); return; }
+        setPreview(result.preview);
+        return;
+      }
+      setFile(null); setPreview(null); if (fileInputRef.current) fileInputRef.current.value = "";
+      setNotice("Source card saved for pricing review. Saving does not publish a pricing version.");
+      await load();
+    } catch {
+      setNotice("Unable to process the rate card. Recheck the saved list before retrying.");
+    } finally { setSaving(false); }
   };
 
   const download = async (cardId: string) => {
@@ -57,11 +70,27 @@ export default function RateCardsPage() {
   return <div className="space-y-5">
     <div><h1 className="text-2xl font-semibold tracking-tight">Rate cards</h1><p className="mt-1 text-sm text-muted-foreground">Upload one private source card per client and courier account. A missing account-specific card automatically uses the client’s Standard B2B fallback.</p></div>
     <section className="rounded-xl border border-border bg-card p-4"><div className="grid gap-3 md:grid-cols-[1fr_180px_1fr_auto]">
-      <select value={clientId} onChange={(event) => setClientId(event.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">Select client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
-      <select value={accountCode} onChange={(event) => setAccountCode(event.target.value)} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="other">Standard B2B fallback</option>{providerAccounts.map((account) => <option key={account.id} value={account.account_name}>{account.account_name}{account.enabled === false ? " · disabled" : ""}</option>)}</select>
-      <div className="flex min-w-0 items-center gap-2"><input ref={fileInputRef} id="rate-card-file" type="file" accept="application/pdf,.csv,.xlsx" onChange={(event) => setFile(event.target.files?.[0] ?? null)} className="sr-only" /><label htmlFor="rate-card-file" className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-input bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-within:ring-2 focus-within:ring-ring"><Upload className="size-4" />Choose file</label><span className="min-w-0 truncate text-sm text-muted-foreground" title={file?.name}>{file?.name ?? "No file chosen"}</span></div>
-      <button disabled={!clientId || !file || saving} onClick={() => void upload()} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-4 text-sm font-semibold text-primary-foreground disabled:opacity-50"><Upload className="size-4" />{saving ? "Uploading…" : "Save rate card"}</button>
-    </div>{notice && <p role="status" className="mt-3 text-xs text-muted-foreground">{notice}</p>}</section>
+      <select value={clientId} disabled={saving} onChange={(event) => { setClientId(event.target.value); setAccountCode("other"); setProviderAccounts([]); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">Select client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
+      <select value={accountCode} disabled={saving} onChange={(event) => { setAccountCode(event.target.value); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="other">Standard B2B fallback</option>{providerAccounts.map((account) => <option key={account.id} value={account.account_name}>{account.account_name}{account.enabled === false ? " · disabled" : ""}</option>)}</select>
+      <div className="flex min-w-0 items-center gap-2"><input ref={fileInputRef} id="rate-card-file" type="file" accept=".csv,.xlsx" disabled={saving} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setPreview(null); setNotice(""); }} className="sr-only" /><label htmlFor="rate-card-file" className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-input bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-within:ring-2 focus-within:ring-ring"><Upload className="size-4" />Choose file</label><span className="min-w-0 truncate text-sm text-muted-foreground" title={file?.name}>{file?.name ?? "No file chosen"}</span></div>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" disabled={!clientId || !file || saving} onClick={() => void upload(true)} className="h-10 rounded-lg border border-input px-3 text-sm font-semibold disabled:opacity-50">Preview rates</button>
+        <button type="button" disabled={!preview || preview.zeroLanes.length > 0 || saving} onClick={() => void upload(false)} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50"><Upload className="size-4" />Save source card</button>
+      </div>
+    </div>
+    {saving && <p role="status" className="mt-3 text-xs text-muted-foreground">Processing rate card…</p>}
+    {notice && <p role="status" className="mt-3 text-xs text-muted-foreground">{notice}</p>}
+    {preview && <div className="mt-4 rounded-lg border border-border p-3 text-sm">
+      <p className="font-semibold">{preview.filename} · {preview.accountCode === "other" ? "Standard B2B fallback" : preview.accountCode} · {preview.laneCount} lanes</p>
+      <p className="mt-1 text-xs text-muted-foreground">Preview only. No rates have been saved or published.</p>
+      {preview.zeroLanes.length > 0 && <p role="alert" className="mt-2 text-xs text-destructive">Cannot save: {preview.zeroLanes.length} zero-rate lanes, including {preview.zeroLanes.slice(0, 6).join(", ")}.</p>}
+      <details className="mt-3"><summary className="cursor-pointer font-medium">Review all parsed routes and rates</summary><div className="mt-2 max-h-64 overflow-auto">
+        <table className="w-full text-left text-xs"><caption className="sr-only">Parsed rates before saving</caption><thead><tr><th scope="col">Origin</th><th scope="col">Destination</th><th scope="col">₹ / kg</th></tr></thead><tbody>
+          {preview.rows.map(row => <tr key={row.origin_zone + "→" + row.destination_zone}><td>{row.origin_zone}</td><td>{row.destination_zone}</td><td>{row.rate_per_kg}</td></tr>)}
+        </tbody></table>
+      </div></details>
+    </div>}
+    </section>
     <section className="overflow-hidden rounded-xl border border-border bg-card"><div className="divide-y divide-border/60">{cards.map((card) => { const client = Array.isArray(card.client_accounts) ? card.client_accounts[0] : card.client_accounts; const normalized = card.normalization_status === "normalized"; const scopeLabel = card.account_code === "other" ? "Standard B2B fallback" : `Delhivery · ${card.account_code}`; return <div key={card.id} className="flex items-center gap-3 p-4"><div className="min-w-0 flex-1"><p className="text-sm font-semibold">{client?.legal_name ?? card.client_id}</p><p className="mt-1 truncate text-xs text-muted-foreground">{scopeLabel} · {card.original_filename} · {(card.byte_size / 1024 / 1024).toFixed(2)} MB · {new Date(card.updated_at).toLocaleDateString()}</p><p className={`mt-1 text-[10px] font-semibold ${normalized ? "text-emerald-600" : "text-amber-600"}`}>{normalized ? "Matrix normalized and ready for pricing review" : "Manual matrix review required before publishing"}</p></div><button onClick={() => void download(card.id)} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs font-semibold hover:bg-muted"><Download className="size-3.5" />Download</button></div>; })}{!cards.length && <p className="p-8 text-center text-sm text-muted-foreground">No rate cards uploaded.</p>}</div></section>
   </div>;
 }

@@ -10,19 +10,30 @@ const LEGACY_ZONES = ["N1", "N2", "E", "NE", "W1", "W2", "S1", "S2", "Central"];
 const STANDARD_ZONES = ["N1", "N2", "N3", "N4", "C1", "C2", "W1", "W2", "S1", "S2", "S3", "S4", "E1", "E2", "NE1", "NE2"];
 function zonesFor(accountCode: AccountCode) { return accountCode === "04" || accountCode === "08" ? LEGACY_ZONES : STANDARD_ZONES; }
 
+// Empty spreadsheet cells are missing data, not a zero rate. Treating them as
+// Number("") silently produced sparse cards (for example, 9 populated lanes
+// and 72 false zeroes). Explicit numeric zero remains valid.
+function requiredRate(value: unknown): number | null {
+  const text = String(value ?? "").trim();
+  if (!text) return null;
+  const number = Number(text);
+  return Number.isFinite(number) && number >= 0 ? number : null;
+}
+
 function csvRows(text: string): string[][] {
   return text.trim().split(/\r?\n/).map((line) => line.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map((cell) => cell.trim().replace(/^"|"$/g, "")));
 }
 
 function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[] | null {
   const zones = zonesFor(accountCode);
-  const indexedRows = zones.length === STANDARD_ZONES.length
+  // Explicit destination labels take precedence over positional formats.
+  const headerIndex = rows.findIndex((row) => zones.filter((zone) => row.some((cell) => cell.trim() === zone)).length >= Math.min(3, zones.length));
+  const indexedRows = headerIndex < 0 && zones.length === STANDARD_ZONES.length
     ? rows.filter((row) => {
         if (row.length < zones.length + 1) return false;
         const origin = Number(String(row[0] ?? "").trim());
         return Number.isInteger(origin) && origin >= 0 && origin < zones.length && row.slice(1, zones.length + 1).every((cell) => {
-          const value = Number(String(cell ?? "").trim());
-          return Number.isFinite(value) && value >= 0;
+          return requiredRate(cell) !== null;
         });
       })
     : [];
@@ -31,37 +42,42 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
     return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
       origin_zone: origin,
       destination_zone: destination,
-      rate_per_kg: Number(orderedRows[rowIndex][columnIndex + 1]),
+      rate_per_kg: requiredRate(orderedRows[rowIndex][columnIndex + 1])!,
     })));
   }
-  const labelledRows = zones.length === STANDARD_ZONES.length
-    ? zones.map((zone) => rows.find((row) => String(row[0] ?? "").trim() === zone && row.length >= zones.length + 1 && row.slice(1, zones.length + 1).every((cell) => Number.isFinite(Number(String(cell ?? "").trim())) && Number(String(cell ?? "").trim()) >= 0)))
+  const labelledRows = headerIndex < 0 && zones.length === STANDARD_ZONES.length
+    ? zones.map((zone) => rows.find((row) => String(row[0] ?? "").trim() === zone && row.length >= zones.length + 1 && row.slice(1, zones.length + 1).every((cell) => requiredRate(cell) !== null)))
     : [];
   if (labelledRows.length === zones.length && labelledRows.every(Boolean)) {
     return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
       origin_zone: origin,
       destination_zone: destination,
-      rate_per_kg: Number(labelledRows[rowIndex]![columnIndex + 1]),
+      rate_per_kg: requiredRate(labelledRows[rowIndex]![columnIndex + 1])!,
     })));
   }
   // The supplied XLSX cards use numeric row/column indexes (0..15) rather
   // than repeating the zone labels. Those indexes follow the standard B2B
   // zone order used by the pricing engine.
   const indexedHeader = rows.findIndex((row) => zones.length === STANDARD_ZONES.length && row.length >= zones.length + 1 && !String(row[0] ?? "").trim() && row.slice(1, zones.length + 1).every((cell, index) => String(cell).trim() === String(index)));
-  if (indexedHeader >= 0) {
+  if (headerIndex < 0 && indexedHeader >= 0) {
     const matrixRows = rows.slice(indexedHeader + 1, indexedHeader + 1 + zones.length);
     if (matrixRows.length !== zones.length || !matrixRows.every((row, index) => String(row[0]).trim() === String(index) && row.length >= zones.length + 1)) return null;
     const indexedMatrix = zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => {
-      const value = Number(matrixRows[rowIndex][columnIndex + 1]);
+      const value = requiredRate(matrixRows[rowIndex][columnIndex + 1]);
       return { origin_zone: origin, destination_zone: destination, rate_per_kg: value };
     }));
-    return indexedMatrix.every((row) => Number.isFinite(row.rate_per_kg) && row.rate_per_kg >= 0) ? indexedMatrix : null;
+    return indexedMatrix.every((row) => row.rate_per_kg !== null) ? indexedMatrix as MatrixRow[] : null;
   }
-  const headerIndex = rows.findIndex((row) => zones.filter((zone) => row.some((cell) => cell.trim() === zone)).length >= Math.min(3, zones.length));
+
   if (headerIndex < 0) return null;
   const header = rows[headerIndex];
   const columns = new Map<string, number>();
-  header.forEach((cell, index) => { const zone = cell.trim(); if (zones.includes(zone)) columns.set(zone, index); });
+  for (const [index, cell] of header.entries()) {
+    const zone = (cell ?? "").trim();
+    if (!zones.includes(zone)) continue;
+    if (columns.has(zone)) return null;
+    columns.set(zone, index);
+  }
   if (columns.size !== zones.length) return null;
   const result: MatrixRow[] = [];
   const matrixRows = new Map<string, string[]>();
@@ -79,8 +95,8 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
     const row = matrixRows.get(origin);
     if (!row) return null;
     for (const destination of zones) {
-      const value = Number(row[columns.get(destination) ?? -1]);
-      if (!Number.isFinite(value) || value < 0) return null;
+      const value = requiredRate(row[columns.get(destination) ?? -1]);
+      if (value === null) return null;
       result.push({ origin_zone: origin, destination_zone: destination, rate_per_kg: value });
     }
   }
@@ -140,10 +156,16 @@ export async function POST(request: Request) {
   if (!clientId || !/^(04|08|other|[A-Z0-9][A-Z0-9 ._-]{1,99})$/.test(accountCode) || !(file instanceof File)) return NextResponse.json({ error: "A client, provider account scope, and rate-card file are required." }, { status: 400 });
   if (!allowed.has(file.type) || file.size < 1 || file.size > MAX_BYTES) return NextResponse.json({ error: "Upload a PDF, CSV, or XLSX file up to 10 MB." }, { status: 400 });
   const normalized = await normalizeSource(file, accountCode);
-  if (normalized.status === "failed") return NextResponse.json({ error: "The uploaded matrix could not be normalized. Check that it contains the expected directional zone table, then upload it again." }, { status: 400 });
+  if (normalized.status !== "normalized") return NextResponse.json({ error: "This file needs manual review and was not activated. Upload a complete CSV/XLSX directional zone matrix; blank or missing lanes are rejected." }, { status: 400 });
   const admin = createAdminClient();
   const { data: client } = await admin.from("client_accounts").select("id").eq("id", clientId).maybeSingle();
   if (!client) return NextResponse.json({ error: "Client account was not found." }, { status: 404 });
+  const matrix = normalized.rows ?? [];
+  const zeroLanes = matrix.filter((row) => row.rate_per_kg === 0).map((row) => row.origin_zone + " → " + row.destination_zone);
+  if (form.get("validateOnly") === "true") {
+    return NextResponse.json({ preview: { filename: file.name, accountCode, laneCount: matrix.length, zeroLanes, rows: matrix } });
+  }
+  if (zeroLanes.length) return NextResponse.json({ error: "Zero-rate lanes are not billable rates and cannot be saved: " + zeroLanes.slice(0, 6).join(", ") + (zeroLanes.length > 6 ? " and others." : ".") }, { status: 400 });
   const { data: previous } = await admin.from("rate_cards").select("id,object_path").eq("client_id", clientId).eq("account_code", accountCode).maybeSingle();
   const extension = file.type === "application/pdf" ? "pdf" : file.type === "text/csv" || file.type === "application/vnd.ms-excel" ? "csv" : "xlsx";
   const objectPath = `${clientId}/${crypto.randomUUID()}.${extension}`;

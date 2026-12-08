@@ -39,6 +39,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
   const [defaultWeight, setDefaultWeight] = useState(20);
   const [status, setStatus] = useState("");
   const [selected, setSelected] = useState("");
+  const [chargeDraft, setChargeDraft] = useState("");
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -62,7 +63,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
     setRules(existing?.charge_rules.map(asForm) ?? []);
     setGst(existing?.gst_percent == null ? "" : String(existing.gst_percent));
     setWeight(existing?.minimum_weight_kg == null ? "" : String(existing.minimum_weight_kg));
-    setSelected(""); setStatus(""); setDirty(false);
+    setSelected(""); setChargeDraft(""); setStatus(""); setDirty(false);
   };
   const update = (index: number, values: Partial<Rule>) => { setRules(current => current.map((rule, i) => i === index ? { ...rule, ...values } : rule)); setDirty(true); };
   const add = () => {
@@ -71,6 +72,31 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
     const [label, calculation_type, basis, value] = presets[selected] ?? ["", "fixed", "freight", "0"];
     const rule = original ? asForm(original) : { code: selected === "__custom" ? "" : selected, label, calculation_type, basis, value, minimum: "", maximum: "", condition: selected === "green_tax" ? "delivery_delhi" : selected === "cod_fee" ? "cod_or_to_pay" : selected === "appointment_delivery" || selected === "csd_army_mall" ? selected : "", enabled: true };
     setRules(current => [...current, rule]); setDirty(true); setSelected("");
+  };
+
+  const reviewDraft = () => {
+    if (!scope || !chargeDraft.trim()) return;
+    try {
+      const candidate = JSON.parse(chargeDraft) as { account_scope?: unknown; gst_percent?: unknown; minimum_weight_kg?: unknown; charge_rules?: unknown };
+      if (candidate.account_scope !== scope || !Array.isArray(candidate.charge_rules) || !candidate.charge_rules.length || candidate.charge_rules.length > 60) throw new Error();
+      const kinds = new Set(["fixed", "percent", "per_kg", "minimum", "maximum"]);
+      const bases = new Set(["freight", "freight_plus_docket", "invoice_value", "chargeable_weight", "subtotal"]);
+      const conditions = new Set(["", "oda_or_opa", "rto", "cod_or_to_pay", "delivery_delhi", "appointment_delivery", "csd_army_mall"]);
+      const seen = new Set<string>();
+      const numeric = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value >= 0;
+      const next = candidate.charge_rules.map((item): Rule => {
+        if (!item || typeof item !== "object") throw new Error();
+        const { code, label, calculation_type, basis, enabled, value, minimum, maximum } = item;
+        const condition = item.condition ?? "";
+        if (typeof code !== "string" || !/^[a-z][a-z0-9_]{1,47}$/.test(code) || seen.has(code) || typeof label !== "string" || !label.trim() || !kinds.has(calculation_type) || !bases.has(basis) || !conditions.has(condition) || typeof enabled !== "boolean" || !numeric(value) || (minimum != null && !numeric(minimum)) || (maximum != null && !numeric(maximum))) throw new Error();
+        seen.add(code);
+        return { code, label, calculation_type, basis, condition, enabled, value: String(value), minimum: minimum == null ? "" : String(minimum), maximum: maximum == null ? "" : String(maximum) };
+      });
+      if (candidate.gst_percent != null && (!numeric(candidate.gst_percent) || Number(candidate.gst_percent) > 100)) throw new Error();
+      if (candidate.minimum_weight_kg != null && (!numeric(candidate.minimum_weight_kg) || Number(candidate.minimum_weight_kg) <= 0)) throw new Error();
+      setRules(next); setGst(candidate.gst_percent == null ? "" : String(candidate.gst_percent)); setWeight(candidate.minimum_weight_kg == null ? "" : String(candidate.minimum_weight_kg)); setUseSource(false); setDirty(true);
+      setStatus("Draft loaded into the form. Review it before saving. Nothing has been published.");
+    } catch { setStatus("Could not load this draft. Check that its courier account matches and every rule is valid."); }
   };
 
   const save = async () => {
@@ -100,6 +126,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
     <fieldset disabled={!loaded || !scope || saving || hasDraft} className="space-y-3 disabled:opacity-70">
       <div className="flex gap-3"><label className="text-xs">GST %<input type="number" min="0" max="100" step="0.01" placeholder={"Default: " + defaultGst} className={styles} value={gst} onChange={event => { setGst(event.target.value); setDirty(true); }} /></label>
       <label className="text-xs">Minimum chargeable kg<input type="number" min="0.01" step="0.01" placeholder={"Default: " + defaultWeight} className={styles} value={weight} onChange={event => { setWeight(event.target.value); setDirty(true); }} /></label></div>
+      <details className="rounded border border-border p-2"><summary className="cursor-pointer text-xs font-medium">Paste charge draft for review</summary><label className="mt-2 block text-xs">Charge draft JSON<textarea rows={4} className="w-full rounded border border-input bg-background p-2" value={chargeDraft} onChange={event => setChargeDraft(event.target.value)} /></label><button type="button" className="mt-1 rounded border border-input px-2 py-1 text-xs" disabled={!chargeDraft.trim()} onClick={reviewDraft}>Load draft for review</button></details>
       <div className="flex gap-2"><select aria-label="Charge to override" className={styles} value={selected} onChange={event => setSelected(event.target.value)}><option value="">Choose a charge</option>{options.map(code => <option key={code} value={code}>{presets[code]?.[0] ?? baseline.find(rule => rule.code === code)?.label ?? code}</option>)}<option value="__custom">New custom charge</option></select><button type="button" disabled={!selected} onClick={add} className="shrink-0 rounded border border-input px-3 text-sm">Add override</button></div>
       {rules.map((rule, i) => <div key={i} className="grid gap-2 rounded border border-border p-2 sm:grid-cols-3">
         <label className="text-xs">Code<input className={styles} value={rule.code} onChange={event => update(i, { code: event.target.value })} /></label>

@@ -20,10 +20,14 @@ const presets: Record<string, [string, string, string, string]> = {
   rto: ["RTO charge", "per_kg", "chargeable_weight", "0"],
   green_tax: ["Delhi green tax", "per_kg", "chargeable_weight", "0.5"],
   cod_fee: ["COD / To-pay fee", "fixed", "freight", "100"],
+  appointment_delivery: ["Appointment delivery", "per_kg", "chargeable_weight", "3"],
+  csd_army_mall: ["CSD / Army / mall delivery", "fixed", "freight", "0"],
 };
 
-export function ClientChargeSettings({ clientId, versionId, hasDraft, onSaved }: { clientId: string; versionId: string; hasDraft: boolean; onSaved: () => void }) {
+export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCards, onSaved }: { clientId: string; versionId: string; hasDraft: boolean; sourceCards: Array<{ id: string; account_code: string; updated_at: string; original_filename: string; normalization_status?: string }>; onSaved: () => void }) {
   const [scope, setScope] = useState("");
+  const [useSource, setUseSource] = useState(false);
+  const source = sourceCards.find(row => row.account_code === scope && row.normalization_status === "normalized");
   const [accounts, setAccounts] = useState<Record<string, {charge_rules: Stored[]; gst_percent: number | null; minimum_weight_kg: number | null}>>({});
   const [weight, setWeight] = useState("");
   const [baseline, setBaseline] = useState<Stored[]>([]);
@@ -54,7 +58,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, onSaved }:
 
   const selectScope = (value: string) => {
     const existing = accounts[value];
-    setScope(value);
+    setScope(value); setUseSource(false);
     setRules(existing?.charge_rules.map(asForm) ?? []);
     setGst(existing?.gst_percent == null ? "" : String(existing.gst_percent));
     setWeight(existing?.minimum_weight_kg == null ? "" : String(existing.minimum_weight_kg));
@@ -65,7 +69,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, onSaved }:
     if (!selected) return;
     const original = baseline.find(rule => rule.code === selected);
     const [label, calculation_type, basis, value] = presets[selected] ?? ["", "fixed", "freight", "0"];
-    const rule = original ? asForm(original) : { code: selected === "__custom" ? "" : selected, label, calculation_type, basis, value, minimum: "", maximum: "", condition: selected === "green_tax" ? "delivery_delhi" : selected === "cod_fee" ? "cod_or_to_pay" : "", enabled: true };
+    const rule = original ? asForm(original) : { code: selected === "__custom" ? "" : selected, label, calculation_type, basis, value, minimum: "", maximum: "", condition: selected === "green_tax" ? "delivery_delhi" : selected === "cod_fee" ? "cod_or_to_pay" : selected === "appointment_delivery" || selected === "csd_army_mall" ? selected : "", enabled: true };
     setRules(current => [...current, rule]); setDirty(true); setSelected("");
   };
 
@@ -80,7 +84,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, onSaved }:
     const overrides = rules.map(rule => ({ ...rule, code: rule.code.trim(), label: rule.label.trim(), value: Number(rule.value), minimum: rule.minimum === "" ? null : Number(rule.minimum), maximum: rule.maximum === "" ? null : Number(rule.maximum), condition: rule.code === "minimum_freight" ? null : rule.condition || null }));
     setSaving(true); setStatus("");
     try {
-      await pssApi("/v1/pricing/versions/" + encodeURIComponent(versionId) + "/client-charges", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ client_id: clientId, account_scope: scope, overrides, gst_percent: gst.trim() ? Number(gst) : null, minimum_weight_kg: weight.trim() ? Number(weight) : null }) });
+      await pssApi("/v1/pricing/versions/" + encodeURIComponent(versionId) + "/client-charges", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ client_id: clientId, account_scope: scope, overrides, gst_percent: gst.trim() ? Number(gst) : null, minimum_weight_kg: weight.trim() ? Number(weight) : null, ...(useSource && source ? { source_rate_card: { id: source.id, updated_at: source.updated_at } } : {}) }) });
       setDirty(false); onSaved();
     } catch (error) { setStatus(error instanceof Error ? error.message : "Could not save charges. Refresh before retrying."); }
     finally { setSaving(false); }
@@ -88,7 +92,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, onSaved }:
 
   const options = [...new Set([...Object.keys(presets), ...baseline.map(rule => rule.code)])].filter(code => !rules.some(rule => rule.code === code));
   return <section className="space-y-3 rounded-xl border border-border bg-card p-4">
-    <header><h2 className="text-sm font-semibold">Courier account pricing</h2><p className="text-xs text-muted-foreground">Set charges for one Delhivery B2B courier account at a time. Changes apply only to future quotes and bookings for that account and client. Lane rates stay on the rate card.</p></header>
+    <header><h2 className="text-sm font-semibold">Courier account pricing</h2><p className="text-xs text-muted-foreground">Set charges for one Delhivery B2B courier account at a time. Changes apply only to future quotes and bookings for that account and client. Lane rates can only be replaced from an uploaded rate card.</p></header>
     {!versionId && <p className="text-xs text-muted-foreground">Select a client with an active pricing version.</p>}
     {hasDraft && <p className="text-xs text-muted-foreground">Publish or resolve this client’s existing pricing draft before saving charge overrides.</p>}
     <label className="block text-xs">Courier account<select className={styles} value={scope} disabled={!loaded || saving} onChange={event => { if (!dirty || window.confirm("Discard unsaved edits to this courier?")) selectScope(event.target.value); }}><option value="">Select a courier account</option>{Object.keys(accounts).map(account => <option key={account} value={account}>{account}</option>)}</select></label>
@@ -103,11 +107,12 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, onSaved }:
         <label className="text-xs">Type<select value={rule.calculation_type} className={styles} onChange={event => update(i, { calculation_type: event.target.value })}>{[["fixed","Fixed rupees"],["per_kg","Rupees per kg"],["percent","Percentage"],["minimum","Minimum adjustment"],["maximum","Capped charge"]].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         <label className="text-xs">Basis<select value={rule.basis} className={styles} onChange={event => update(i, { basis: event.target.value })}>{[["freight","Freight"],["freight_plus_docket","Freight + docket"],["invoice_value","Declared value"],["chargeable_weight","Chargeable weight"],["subtotal","Running subtotal"]].map(([value,label]) => <option key={value} value={value}>{label}</option>)}</select></label>
         {(rule.code === "minimum_freight" ? (["value"] as const) : (["value","minimum","maximum"] as const)).map(key => <label className="text-xs capitalize" key={key}>{key}<input type="number" min="0" step="any" className={styles} value={rule[key]} onChange={event => update(i, { [key]: event.target.value })} /></label>)}
-        <label className="text-xs">When to apply<select disabled={["oda","rto","minimum_freight"].includes(rule.code)} className={styles} value={rule.condition} onChange={event => update(i, { condition: event.target.value })}><option value="">Always</option><option value="oda_or_opa">ODA / OPA</option><option value="rto">Returns</option><option value="cod_or_to_pay">COD / To-pay</option><option value="delivery_delhi">Destination Delhi</option></select></label>
+        <label className="text-xs">When to apply<select disabled={["oda","rto","minimum_freight"].includes(rule.code)} className={styles} value={rule.condition} onChange={event => update(i, { condition: event.target.value })}><option value="">Always</option><option value="oda_or_opa">ODA / OPA</option><option value="rto">Returns</option><option value="cod_or_to_pay">COD / To-pay</option><option value="delivery_delhi">Destination Delhi</option><option value="appointment_delivery">Appointment delivery</option><option value="csd_army_mall">CSD / Army / mall delivery</option></select></label>
         <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={rule.enabled} onChange={event => update(i, { enabled: event.target.checked })} />Enabled</label>
         <button type="button" onClick={() => { setRules(current => current.filter((_, index) => i !== index)); setDirty(true); }} className="text-left text-xs underline">Remove override (use default)</button>
       </div>)}
-      <button type="button" disabled={!dirty} onClick={() => void save()} className="rounded bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:opacity-50">{saving ? "Saving…" : "Save charges for this courier"}</button>
+      {source && <label className="flex gap-2 text-xs"><input type="checkbox" checked={useSource} onChange={event => { setUseSource(event.target.checked); setDirty(true); }} /> Publish the lanes from {source.original_filename} together with these charges</label>}
+      <button type="button" disabled={!dirty} onClick={() => void save()} className="rounded bg-primary px-3 py-2 text-xs font-semibold text-primary-foreground disabled:opacity-50">{saving ? "Saving…" : "Save pricing for this courier"}</button>
     </fieldset>
     {status && <p role="status" className="text-sm">{status}</p>}
   </section>;

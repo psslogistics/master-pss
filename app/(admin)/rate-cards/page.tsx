@@ -4,10 +4,11 @@ import { useEffect, useRef, useState } from "react";
 import { Download, Upload } from "lucide-react";
 import { useAdmin } from "@/components/admin/admin-provider";
 import { pssApi } from "@/lib/pss-api";
+import { SourceChargeEvidence, type SourceReview } from "@/components/admin/source-charge-evidence";
 
 type AccountCode = string;
 type RateCard = { id: string; client_id: string; account_code: AccountCode; original_filename: string; byte_size: number; updated_at: string; normalization_status?: "normalized" | "manual_review" | "failed"; client_accounts?: { legal_name?: string; client_code?: string } | { legal_name?: string; client_code?: string }[] };
-type RateCardPreview = { filename: string; accountCode: string; laneCount: number; zeroLanes: string[]; rows: Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> };
+type RateCardPreview = { filename: string; accountCode: string; laneCount: number; zeroLanes: string[]; sourceReview?: SourceReview; rows: Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> };
 type ProviderAccount = { id: string; provider: string; account_name: string; status?: string; enabled?: boolean; policy_exists?: boolean; explicitly_configured?: boolean };
 
 export default function RateCardsPage() {
@@ -68,7 +69,7 @@ export default function RateCardsPage() {
   };
 
   return <div className="space-y-5">
-    <div><h1 className="text-2xl font-semibold tracking-tight">Rate cards</h1><p className="mt-1 text-sm text-muted-foreground">Upload one private source card per client and courier account. A missing account-specific card automatically uses the client’s Standard B2B fallback.</p></div>
+    <div><h1 className="text-2xl font-semibold tracking-tight">Rate cards</h1><p className="mt-1 text-sm text-muted-foreground">Upload one private source card per client and courier account. Lane and surcharge evidence is reviewed separately. Uploads do not publish pricing.</p></div>
     <section className="rounded-xl border border-border bg-card p-4"><div className="grid gap-3 md:grid-cols-[1fr_180px_1fr_auto]">
       <select value={clientId} disabled={saving} onChange={(event) => { setClientId(event.target.value); setAccountCode("other"); setProviderAccounts([]); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">Select client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
       <select value={accountCode} disabled={saving} onChange={(event) => { setAccountCode(event.target.value); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="other">Standard B2B fallback</option>{providerAccounts.map((account) => <option key={account.id} value={account.account_name}>{account.account_name}{account.enabled === false ? " · disabled" : ""}</option>)}</select>
@@ -84,6 +85,7 @@ export default function RateCardsPage() {
       <p className="font-semibold">{preview.filename} · {preview.accountCode === "other" ? "Standard B2B fallback" : preview.accountCode} · {preview.laneCount} lanes</p>
       <p className="mt-1 text-xs text-muted-foreground">Preview only. No rates have been saved or published.</p>
       {preview.zeroLanes.length > 0 && <p role="alert" className="mt-2 text-xs text-destructive">Cannot save: {preview.zeroLanes.length} zero-rate lanes, including {preview.zeroLanes.slice(0, 6).join(", ")}.</p>}
+      {preview.sourceReview && <div className="mt-3"><SourceChargeEvidence review={preview.sourceReview} /></div>}
       <details className="mt-3"><summary className="cursor-pointer font-medium">Review all parsed routes and rates</summary><div className="mt-2 max-h-64 overflow-auto">
         <table className="w-full text-left text-xs"><caption className="sr-only">Parsed rates before saving</caption><thead><tr><th scope="col">Origin</th><th scope="col">Destination</th><th scope="col">₹ / kg</th></tr></thead><tbody>
           {preview.rows.map(row => <tr key={row.origin_zone + "→" + row.destination_zone}><td>{row.origin_zone}</td><td>{row.destination_zone}</td><td>{row.rate_per_kg}</td></tr>)}
@@ -91,6 +93,6 @@ export default function RateCardsPage() {
       </div></details>
     </div>}
     </section>
-    <section className="overflow-hidden rounded-xl border border-border bg-card"><div className="divide-y divide-border/60">{cards.map((card) => { const client = Array.isArray(card.client_accounts) ? card.client_accounts[0] : card.client_accounts; const normalized = card.normalization_status === "normalized"; const scopeLabel = card.account_code === "other" ? "Standard B2B fallback" : `Delhivery · ${card.account_code}`; return <div key={card.id} className="flex items-center gap-3 p-4"><div className="min-w-0 flex-1"><p className="text-sm font-semibold">{client?.legal_name ?? card.client_id}</p><p className="mt-1 truncate text-xs text-muted-foreground">{scopeLabel} · {card.original_filename} · {(card.byte_size / 1024 / 1024).toFixed(2)} MB · {new Date(card.updated_at).toLocaleDateString()}</p><p className={`mt-1 text-[10px] font-semibold ${normalized ? "text-emerald-600" : "text-amber-600"}`}>{normalized ? "Matrix normalized and ready for pricing review" : "Manual matrix review required before publishing"}</p></div><button onClick={() => void download(card.id)} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs font-semibold hover:bg-muted"><Download className="size-3.5" />Download</button></div>; })}{!cards.length && <p className="p-8 text-center text-sm text-muted-foreground">No rate cards uploaded.</p>}</div></section>
+    <section className="overflow-hidden rounded-xl border border-border bg-card"><div className="divide-y divide-border/60">{cards.map((card) => { const client = Array.isArray(card.client_accounts) ? card.client_accounts[0] : card.client_accounts; const normalized = card.normalization_status === "normalized"; const scopeLabel = card.account_code === "other" ? "Standard B2B fallback" : `Delhivery · ${card.account_code}`; return <div key={card.id} className="flex items-center gap-3 p-4"><div className="min-w-0 flex-1"><p className="text-sm font-semibold">{client?.legal_name ?? card.client_id}</p><p className="mt-1 truncate text-xs text-muted-foreground">{scopeLabel} · {card.original_filename} · {(card.byte_size / 1024 / 1024).toFixed(2)} MB · {new Date(card.updated_at).toLocaleDateString()}</p><p className={`mt-1 text-[10px] font-semibold ${normalized ? "text-emerald-600" : "text-amber-600"}`}>{normalized ? "Lane matrix normalized. Charge approval is separate." : "Manual matrix review required before publishing"}</p></div><button onClick={() => void download(card.id)} className="inline-flex items-center gap-2 rounded-lg border border-border px-3 py-2 text-xs font-semibold hover:bg-muted"><Download className="size-3.5" />Download</button></div>; })}{!cards.length && <p className="p-8 text-center text-sm text-muted-foreground">No rate cards uploaded.</p>}</div></section>
   </div>;
 }

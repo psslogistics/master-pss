@@ -8,7 +8,7 @@ const source = await fs.readFile(new URL("../app/api/admin/rate-cards/route.ts",
 const helpers = source.slice(source.indexOf("const allowed"), source.indexOf("export async function GET"));
 const post = source.slice(source.indexOf("export async function POST"), source.indexOf("export async function PATCH"));
 assert(helpers && post, "find the real parser and upload entry point");
-const transpiled = ts.transpileModule(helpers + "\n" + post.replace("export async function POST", "async function POST") + "\nglobalThis.post = POST;", {
+const transpiled = ts.transpileModule(helpers + "\n" + post.replace("export async function POST", "async function POST") + "\nglobalThis.post = POST; globalThis.reviewTerms = reviewTerms;", {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.Script },
 }).outputText;
 
@@ -63,6 +63,53 @@ assert.equal(labeled.body.preview.laneCount, 256);
 assert.equal(labeled.body.preview.rows.find(r => r.origin_zone === "N1" && r.destination_zone === "N2").rate_per_kg, 11, "align to the explicit column label, not its position");
 const duplicateHeader = reorderedMatrix.replace("From,NE2,NE1", "From,NE2,NE2");
 assert.equal((await upload(duplicateHeader, { preview: true, account: "other" })).status, 400);
+
+const evidence = await upload(matrix() + '\r\nfsc,"Fuel surcharge; amount, but no basis",%age,15\r\nmin_lr_charge,,LR,250\r\nrov_owner,,dcn,0,25\r\ndivisor,,base_mul,4500\r\nmin_chg_wt,,LR,20', { preview: true });
+assert.equal(evidence.status, 200);
+assert.equal(evidence.body.preview.sourceReview.terms.find(row => row.key === "owner_risk").extracted.amount, 0, "an explicit zero survives");
+assert.equal(evidence.body.preview.sourceReview.terms.find(row => row.key === "owner_risk").extracted.minimum, 25);
+assert.equal(evidence.body.preview.sourceReview.terms.find(row => row.key === "shipment_minimum").extracted.amount, 250);
+assert.equal(evidence.body.preview.sourceReview.terms.find(row => row.key === "fuel").extracted.amountCell, "D11");
+assert.match(evidence.body.preview.sourceReview.warnings.join(" "), /fuel calculation basis/);
+assert(evidence.body.preview.sourceReview.missing.includes("docket"), "shipment minimum is never a docket");
+const slab = await upload(matrix() + '\r\nprocessing,Processing charge per LR,LR,50\r\nfm_cost,For Coloaders,per kg,1,50\r\nODA Charges,Lower Limit (kg >=),Upper Limit (<kg),per kg,Min. Chargeable Amount (Rs.)\r\nODA,0,750,3,750\r\nODA,500,999999,3,750', { preview: true });
+assert.equal(slab.status, 200);
+assert.equal(slab.body.preview.sourceReview.terms.find(row => row.key === "docket").extracted.amount, 50);
+assert.equal(slab.body.preview.sourceReview.terms.filter(row => row.key === "oda" && row.extracted?.minimum === 750).length, 2);
+assert.match(slab.body.preview.sourceReview.warnings.join(" "), /first-mile terms mention coloaders/i);
+assert.match(slab.body.preview.sourceReview.warnings.join(" "), /ODA weight bands overlap/);
+const gap = await upload(matrix() + '\r\nfsc,Fuel,%age,,15', { preview: true });
+assert(gap.body.preview.sourceReview.missing.includes("fuel"), "a missing amount cannot be filled from the next column");
+assert.equal((await upload(matrix() + '\r\n"unfinished', { preview: true })).status, 400);
+// Different carrier layouts, shared parser. Neither the client nor the
+// account name should be needed to identify a charge table.
+const generic = await upload(reorderedMatrix + '\n\n,,Charge Name,Minimum,Rate,Unit\n,,Courier Insurance,100,0.25,%\n,,Owner Risk,,0,Flat\n,,Appointment Delivery Charge,750,3,per kg\n,,Unmapped Fee,,45,INR\n,,Fuel Surcharge,,15%,\n,,Minimum Shipment Charge,invalid,400,INR', { preview: true, account: "unrelated-account" });
+assert.equal(generic.status, 200);
+const review = generic.body.preview.sourceReview;
+const extract = (key) => review.terms.find(term => term.key === key)?.extracted;
+assert.equal(extract("carrier_risk").amount, 0.25);
+assert.equal(extract("carrier_risk").minimum, 100);
+assert.equal(extract("carrier_risk").amountCell, "E20");
+assert.equal(extract("carrier_risk").minimumCell, "D20");
+assert.equal(extract("owner_risk").amount, 0);
+assert.equal(extract("appointment_delivery").unit, "per kg");
+assert.equal(extract("fuel").unit, "percent");
+assert.equal(extract("shipment_minimum"), undefined, "an invalid minimum must not be discarded");
+assert.match(review.warnings.join(" "), /unrecognized charge.*Unmapped Fee/i);
+const duplicate = await upload(matrix() + '\n\n,Charge,Rate,Unit\n,Fuel Surcharge,15,%\n,Fuel Surcharge,17,%\n,Docket Fee,"INR 1,250",', { preview: true });
+assert.equal(duplicate.status, 200);
+assert(duplicate.body.preview.sourceReview.missing.includes("fuel"));
+assert.match(duplicate.body.preview.sourceReview.warnings.join(" "), /conflicting source values for fuel/i);
+assert.equal(duplicate.body.preview.sourceReview.terms.find(term => term.key === "docket").extracted.amount, 1250);
+const shifted = await upload(matrix() + '\n\n,,ODA Charges,Lower Limit (kg >=),Upper Limit (<kg),per kg,Min. Chargeable Amount\n,,ODA,0,750,3,750', { preview: true });
+assert.equal(shifted.body.preview.sourceReview.terms.find(term => term.key === "oda" && term.extracted).extracted.amountCell, "F13");
+const mixed = context.reviewTerms([
+  { name: "B2C_Rates", rows: [["Charge", "Rate", "Unit"], ["Fuel Surcharge", "99", "%"]] },
+  { name: "B2BC Terms", rows: [["Particulars", "Charges", "Unit"], ["Docket Fee", "75", "INR"]] },
+]);
+assert(mixed.missing.includes("fuel"), "consumer rates must not populate missing B2B charges");
+assert.equal(mixed.terms.find(term => term.key === "docket").extracted.amount, 75);
+assert.match(mixed.warnings.join(" "), /excluded from B2B charge review/);
 assert.equal(writes.length, 0, "preview never writes");
 for (const invalid of ["", "not-a-number", "-4"]) {
   assert.equal((await upload(matrix(invalid))).status, 400);

@@ -110,6 +110,14 @@ const mixed = context.reviewTerms([
 assert(mixed.missing.includes("fuel"), "consumer rates must not populate missing B2B charges");
 assert.equal(mixed.terms.find(term => term.key === "docket").extracted.amount, 75);
 assert.match(mixed.warnings.join(" "), /excluded from B2B charge review/);
+
+const sameSheet = await upload(matrix() + '\n\n' + matrix("999"), { preview: true });
+assert.equal(sameSheet.status, 400, "conflicting matrices on a single sheet must not select the first");
+assert.match(sameSheet.body.error, /conflicting or incomplete rate matrices/i);
+const sameRepeated = await upload(matrix() + '\n\n' + matrix(), { preview: true });
+assert.equal(sameRepeated.status, 200, "an identical repeated matrix is safe to preview");
+const partialSecondMatrix = await upload(matrix() + '\n\n' + matrix().split('\n').slice(0, 5).join('\n'), { preview: true });
+assert.equal(partialSecondMatrix.status, 400, "an incomplete second tariff must be flagged for review");
 assert.equal(writes.length, 0, "preview never writes");
 for (const invalid of ["", "not-a-number", "-4"]) {
   assert.equal((await upload(matrix(invalid))).status, 400);

@@ -336,18 +336,36 @@ async function xlsxSheets(bytes: Uint8Array): Promise<Array<{ name: string; rows
   return decoded.sort((a, b) => Number(/b2b/i.test(b.name)) - Number(/b2b/i.test(a.name)));
 }
 
-async function normalizeSource(file: File, accountCode: AccountCode): Promise<{ rows: MatrixRow[] | null; status: "normalized" | "manual_review" | "failed"; sourceReview?: SourceReview }> {
+// Two complete matrices can appear on one worksheet (for example, old and
+// new tariffs pasted together). Compare them just like separate tabs.
+function matrixCandidates(rows: string[][], accountCode: AccountCode): Array<MatrixRow[] | null> {
+  const zones = zonesFor(accountCode);
+  const headers = rows.flatMap((row, i) => {
+    if (row.length < zones.length + 1) return [];
+    const labels = new Set(row.map(cell => cell.trim()));
+    const explicitIndex = zones.length === STANDARD_ZONES.length && !row[0]?.trim() && row.slice(1, zones.length + 1).every((cell, index) => cell.trim() === String(index));
+    return explicitIndex || zones.every(zone => labels.has(zone)) ? [i] : [];
+  });
+  if (!headers.length) {
+    const matrix = matrixFromRows(rows, accountCode);
+    return matrix ? [matrix] : [];
+  }
+  return headers.map((start, i) => matrixFromRows(rows.slice(start, headers[i + 1]), accountCode));
+}
+
+async function normalizeSource(file: File, accountCode: AccountCode): Promise<{ rows: MatrixRow[] | null; status: "normalized" | "manual_review" | "failed"; sourceReview?: SourceReview; issue?: string }> {
   if (file.type === "application/pdf") return { rows: null, status: "manual_review" };
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
     const sheets = file.type === "text/csv" || file.type === "application/vnd.ms-excel"
       ? [{ name: "CSV", rows: csvRows(new TextDecoder().decode(bytes)) }]
       : await xlsxSheets(bytes);
-    const matrices = sheets.filter(sheet => !isConsumerSheet(sheet.name)).map(sheet => matrixFromRows(sheet.rows, accountCode)).filter((m): m is MatrixRow[] => m !== null);
+    const matrices = sheets.filter(sheet => !isConsumerSheet(sheet.name)).flatMap(sheet => matrixCandidates(sheet.rows, accountCode));
     const matrix = matrices[0];
     // A duplicate matrix tab is harmless; conflicting matrices need human
     // disambiguation instead of publishing whichever tab happened to be first.
-    if (!matrix || matrices.some(candidate => candidate.some((row, i) => Math.abs(row.rate_per_kg - matrix[i].rate_per_kg) > 1e-8))) return { rows: null, status: "failed" };
+    if (matrices.length > 1 && (!matrix || matrices.some(candidate => !candidate || candidate.some((row, i) => Math.abs(row.rate_per_kg - matrix[i].rate_per_kg) > 1e-8)))) return { rows: null, status: "failed", issue: "This file contains conflicting or incomplete rate matrices. Keep one complete directional lane matrix and preview again. No rates were changed." };
+    if (!matrix) return { rows: null, status: "failed" };
     return { rows: matrix, status: "normalized", sourceReview: reviewTerms(sheets) };
   } catch { return { rows: null, status: "failed" }; }
 }
@@ -382,7 +400,7 @@ export async function POST(request: Request) {
   if (!clientId || !/^(04|08|other|[A-Z0-9][A-Z0-9 ._-]{1,99})$/.test(accountCode) || !(file instanceof File)) return NextResponse.json({ error: "A client, provider account scope, and rate-card file are required." }, { status: 400 });
   if (!allowed.has(file.type) || file.size < 1 || file.size > MAX_BYTES) return NextResponse.json({ error: "Upload a PDF, CSV, or XLSX file up to 10 MB." }, { status: 400 });
   const normalized = await normalizeSource(file, accountCode);
-  if (normalized.status !== "normalized") return NextResponse.json({ error: "This file needs manual review and was not activated. Upload a complete CSV/XLSX directional zone matrix; blank or missing lanes are rejected." }, { status: 400 });
+  if (normalized.status !== "normalized") return NextResponse.json({ error: normalized.issue ?? "This file needs manual review and was not activated. Upload a complete CSV/XLSX directional zone matrix; blank or missing lanes are rejected." }, { status: 400 });
   const admin = createAdminClient();
   const { data: client } = await admin.from("client_accounts").select("id").eq("id", clientId).maybeSingle();
   if (!client) return NextResponse.json({ error: "Client account was not found." }, { status: 404 });

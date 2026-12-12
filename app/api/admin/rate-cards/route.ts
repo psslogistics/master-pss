@@ -15,7 +15,7 @@ function zonesFor(accountCode: AccountCode) { return accountCode === "04" || acc
 // and 72 false zeroes). Explicit numeric zero remains valid.
 function requiredRate(value: unknown): number | null {
   const text = String(value ?? "").trim();
-  if (!text) return null;
+  if (!/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text)) return null;
   const number = Number(text);
   return Number.isFinite(number) && number >= 0 ? number : null;
 }
@@ -43,6 +43,8 @@ function csvRows(text: string): string[][] {
   return rows;
 }
 
+const MATRIX_CONFLICT = "This file contains conflicting or incomplete rate matrices. Keep one complete directional lane matrix and preview again. No rates were changed.";
+
 function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[] | null {
   const zones = zonesFor(accountCode);
   // Explicit destination labels take precedence over positional formats.
@@ -64,15 +66,24 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
       rate_per_kg: requiredRate(orderedRows[rowIndex][columnIndex + 1])!,
     })));
   }
-  const labelledRows = headerIndex < 0 && zones.length === STANDARD_ZONES.length
-    ? zones.map((zone) => rows.find((row) => String(row[0] ?? "").trim() === zone && row.length >= zones.length + 1 && row.slice(1, zones.length + 1).every((cell) => requiredRate(cell) !== null)))
-    : [];
-  if (labelledRows.length === zones.length && labelledRows.every(Boolean)) {
-    return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
-      origin_zone: origin,
-      destination_zone: destination,
-      rate_per_kg: requiredRate(labelledRows[rowIndex]![columnIndex + 1])!,
-    })));
+  if (headerIndex < 0 && zones.length === STANDARD_ZONES.length) {
+    const unlabelledDestinationRows = new Map<string, number[]>();
+    for (const row of rows) {
+      const origin = row[0]?.trim();
+      if (!origin || !zones.includes(origin) || row.length < zones.length + 1) continue;
+      const rates = row.slice(1, zones.length + 1).map(requiredRate);
+      if (rates.some(rate => rate === null)) continue;
+      const prior = unlabelledDestinationRows.get(origin);
+      if (prior && rates.some((rate, i) => rate !== prior[i])) throw new Error(MATRIX_CONFLICT);
+      unlabelledDestinationRows.set(origin, rates as number[]);
+    }
+    if (unlabelledDestinationRows.size === zones.length) {
+      return zones.flatMap(origin => zones.map((destination, columnIndex) => ({
+        origin_zone: origin,
+        destination_zone: destination,
+        rate_per_kg: unlabelledDestinationRows.get(origin)![columnIndex],
+      })));
+    }
   }
   // The supplied XLSX cards use numeric row/column indexes (0..15) rather
   // than repeating the zone labels. Those indexes follow the standard B2B
@@ -101,13 +112,18 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
   const result: MatrixRow[] = [];
   const matrixRows = new Map<string, string[]>();
   for (const row of rows.slice(headerIndex + 1)) {
-    // Source CSVs append charge rules and city mappings after the matrix. Only
-    // the first row whose leading cell is a zone belongs to the directional
-    // table; later repeated zone rows are unrelated rate-card metadata.
     const origin = row[0]?.trim();
-    if (!origin || !zones.includes(origin) || matrixRows.has(origin)) continue;
-    matrixRows.set(origin, row);
-    if (matrixRows.size === zones.length) break;
+    if (!origin || !zones.includes(origin)) continue;
+    const prior = matrixRows.get(origin);
+    if (prior) {
+      const repeatedRates = zones.map(zone => requiredRate(row[columns.get(zone)!]));
+      // A later sparse zone row may be city/charge metadata. A complete
+      // numerical repeat is another claim about the same lane rates.
+      if (repeatedRates.every(rate => rate !== null)
+        && repeatedRates.some((rate, i) => rate !== requiredRate(prior[columns.get(zones[i])!]))) throw new Error(MATRIX_CONFLICT);
+    } else {
+      matrixRows.set(origin, row);
+    }
   }
   if (matrixRows.size !== zones.length) return null;
   for (const origin of zones) {
@@ -364,10 +380,12 @@ async function normalizeSource(file: File, accountCode: AccountCode): Promise<{ 
     const matrix = matrices[0];
     // A duplicate matrix tab is harmless; conflicting matrices need human
     // disambiguation instead of publishing whichever tab happened to be first.
-    if (matrices.length > 1 && (!matrix || matrices.some(candidate => !candidate || candidate.some((row, i) => Math.abs(row.rate_per_kg - matrix[i].rate_per_kg) > 1e-8)))) return { rows: null, status: "failed", issue: "This file contains conflicting or incomplete rate matrices. Keep one complete directional lane matrix and preview again. No rates were changed." };
+    if (matrices.length > 1 && (!matrix || matrices.some(candidate => !candidate || candidate.some((row, i) => Math.abs(row.rate_per_kg - matrix[i].rate_per_kg) > 1e-8)))) return { rows: null, status: "failed", issue: MATRIX_CONFLICT };
     if (!matrix) return { rows: null, status: "failed" };
     return { rows: matrix, status: "normalized", sourceReview: reviewTerms(sheets) };
-  } catch { return { rows: null, status: "failed" }; }
+  } catch (error) {
+    return { rows: null, status: "failed", ...(error instanceof Error && error.message === MATRIX_CONFLICT ? { issue: MATRIX_CONFLICT } : {}) };
+  }
 }
 
 export async function GET(request: Request) {

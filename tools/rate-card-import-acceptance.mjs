@@ -118,6 +118,22 @@ const sameRepeated = await upload(matrix() + '\n\n' + matrix(), { preview: true 
 assert.equal(sameRepeated.status, 200, "an identical repeated matrix is safe to preview");
 const partialSecondMatrix = await upload(matrix() + '\n\n' + matrix().split('\n').slice(0, 5).join('\n'), { preview: true });
 assert.equal(partialSecondMatrix.status, 400, "an incomplete second tariff must be flagged for review");
+// A repeated origin inside one directional table must not silently select a rate.
+const conflictingOrigin = matrix().split('\n');
+const secondOrigin = conflictingOrigin[1].split(',');
+secondOrigin[2] = "99";
+conflictingOrigin.splice(2, 0, secondOrigin.join(','));
+assert.equal((await upload(conflictingOrigin.join('\n'), { preview: true })).status, 400);
+const repeatedOrigin = matrix().split('\n');
+repeatedOrigin.splice(2, 0, repeatedOrigin[1]);
+assert.equal((await upload(repeatedOrigin.join('\n'), { preview: true })).status, 200);
+const standardWithoutHeader = reorderedMatrix.split('\n').slice(1);
+const alternateOrigin = standardWithoutHeader[0].split(',');
+alternateOrigin[3] = "98";
+standardWithoutHeader.push(alternateOrigin.join(','));
+assert.equal((await upload(standardWithoutHeader.join('\n'), { preview: true, account: "other" })).status, 400);
+assert.equal((await upload(matrix("0x15"), { preview: true })).status, 400, "a hex literal is not a decimal tariff");
+assert.equal((await upload(matrix("2.1e1"), { preview: true })).status, 200, "decimal exponent formats remain supported");
 assert.equal(writes.length, 0, "preview never writes");
 for (const invalid of ["", "not-a-number", "-4"]) {
   assert.equal((await upload(matrix(invalid))).status, 400);

@@ -16,7 +16,9 @@ export default function RateCardsPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [cards, setCards] = useState<RateCard[]>([]);
   const [clientId, setClientId] = useState("");
-  const [accountCode, setAccountCode] = useState<AccountCode>("other");
+  const [accountCode, setAccountCode] = useState<AccountCode>("");
+  const [accountsState, setAccountsState] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [accountsRetry, setAccountsRetry] = useState(0);
   const [providerAccounts, setProviderAccounts] = useState<ProviderAccount[]>([]);
   const [file, setFile] = useState<File | null>(null);
   const [notice, setNotice] = useState("");
@@ -24,23 +26,25 @@ export default function RateCardsPage() {
   const [preview, setPreview] = useState<RateCardPreview | null>(null);
 
   const load = async () => {
-    const response = await fetch("/api/admin/rate-cards");
-    const result = await response.json() as { rateCards?: RateCard[]; error?: string };
-    if (response.ok) setCards(result.rateCards ?? []);
-    else setNotice(result.error ?? "Unable to load rate cards.");
+    try {
+      const response = await fetch("/api/admin/rate-cards");
+      const result = await response.json() as { rateCards?: RateCard[]; error?: string };
+      if (response.ok) setCards(result.rateCards ?? []);
+      else setNotice(result.error ?? "Unable to load rate cards.");
+    } catch { setNotice("Unable to load rate cards. Reload the page to try again."); }
   };
   useEffect(() => { void Promise.resolve().then(load); }, []);
   useEffect(() => {
-    if (!clientId) { void Promise.resolve().then(() => { setProviderAccounts([]); setAccountCode("other"); }); return; }
+    if (!clientId) return;
     let cancelled = false;
     void pssApi<{ data: ProviderAccount[] }>(`/v1/provider-account-policies?client_id=${encodeURIComponent(clientId)}`)
-      .then((result) => { if (!cancelled) setProviderAccounts((result.data ?? []).filter((account) => account.provider === "delhivery")); })
-      .catch(() => { if (!cancelled) setProviderAccounts([]); });
+      .then((result) => { if (!cancelled) { if (!Array.isArray(result.data)) throw new Error("Courier list missing"); setProviderAccounts(result.data.filter((account) => account.provider === "delhivery")); setAccountsState("ready"); } })
+      .catch(() => { if (!cancelled) { setProviderAccounts([]); setAccountsState("error"); } });
     return () => { cancelled = true; };
-  }, [clientId]);
+  }, [clientId, accountsRetry]);
 
   const upload = async (validateOnly: boolean) => {
-    if (!clientId || !file || saving || (!validateOnly && (!preview || preview.zeroLanes.length))) return;
+    if (!clientId || !accountCode || accountsState !== "ready" || !file || saving || (!validateOnly && (!preview || preview.zeroLanes.length))) return;
     setSaving(true); setNotice("");
     if (validateOnly) setPreview(null);
     try {
@@ -71,14 +75,15 @@ export default function RateCardsPage() {
   return <div className="space-y-5">
     <div><h1 className="text-2xl font-semibold tracking-tight">Rate cards</h1><p className="mt-1 text-sm text-muted-foreground">Upload one private source card per client and courier account. Lane and surcharge evidence is reviewed separately. Uploads do not publish pricing.</p></div>
     <section className="rounded-xl border border-border bg-card p-4"><div className="grid gap-3 md:grid-cols-[1fr_180px_1fr_auto]">
-      <select value={clientId} disabled={saving} onChange={(event) => { setClientId(event.target.value); setAccountCode("other"); setProviderAccounts([]); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">Select client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
-      <select value={accountCode} disabled={saving} onChange={(event) => { setAccountCode(event.target.value); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="other">Standard B2B fallback</option>{providerAccounts.map((account) => <option key={account.id} value={account.account_name}>{account.account_name}{account.enabled === false ? " · disabled" : ""}</option>)}</select>
+      <select value={clientId} disabled={saving} onChange={(event) => { const nextClient = event.target.value; setClientId(nextClient); setAccountCode(""); setAccountsState(nextClient ? "loading" : "idle"); setProviderAccounts([]); setFile(null); if (fileInputRef.current) fileInputRef.current.value = ""; setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">Select client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select>
+      <select aria-label="Rate card target" value={accountCode} disabled={saving || accountsState !== "ready"} onChange={(event) => { setAccountCode(event.target.value); setPreview(null); setNotice(""); }} className="h-10 rounded-lg border border-input bg-background px-3 text-sm"><option value="">{accountsState === "loading" ? "Loading courier accounts…" : "Select rate card target"}</option><option value="other">Standard B2B fallback</option>{providerAccounts.map((account) => <option key={account.id} value={account.account_name}>{account.account_name}{account.enabled === false ? " · disabled" : ""}</option>)}</select>
       <div className="flex min-w-0 items-center gap-2"><input ref={fileInputRef} id="rate-card-file" type="file" accept=".csv,.xlsx" disabled={saving} onChange={(event) => { setFile(event.target.files?.[0] ?? null); setPreview(null); setNotice(""); }} className="sr-only" /><label htmlFor="rate-card-file" className="inline-flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-lg border border-input bg-background px-3 text-sm font-medium text-foreground transition-colors hover:bg-muted focus-within:ring-2 focus-within:ring-ring"><Upload className="size-4" />Choose file</label><span className="min-w-0 truncate text-sm text-muted-foreground" title={file?.name}>{file?.name ?? "No file chosen"}</span></div>
       <div className="flex flex-wrap gap-2">
-        <button type="button" disabled={!clientId || !file || saving} onClick={() => void upload(true)} className="h-10 rounded-lg border border-input px-3 text-sm font-semibold disabled:opacity-50">Preview rates</button>
-        <button type="button" disabled={!preview || preview.zeroLanes.length > 0 || saving} onClick={() => void upload(false)} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50"><Upload className="size-4" />Save source card</button>
+        <button type="button" disabled={!clientId || !accountCode || accountsState !== "ready" || !file || saving} onClick={() => void upload(true)} className="h-10 rounded-lg border border-input px-3 text-sm font-semibold disabled:opacity-50">Preview rates</button>
+        <button type="button" disabled={accountsState !== "ready" || !preview || preview.zeroLanes.length > 0 || saving} onClick={() => void upload(false)} className="inline-flex h-10 items-center gap-2 rounded-lg bg-primary px-3 text-sm font-semibold text-primary-foreground disabled:opacity-50"><Upload className="size-4" />Save source card</button>
       </div>
     </div>
+    {accountsState === "error" && <div role="alert" className="mt-3 flex flex-wrap items-center gap-2 text-xs text-destructive"><span>Could not load this client’s courier accounts. Rate card preview and save are disabled until they load.</span><button type="button" className="rounded border px-2 py-1" onClick={() => { setAccountsState("loading"); setAccountsRetry((value) => value + 1); }}>Retry</button></div>}
     {saving && <p role="status" className="mt-3 text-xs text-muted-foreground">Processing rate card…</p>}
     {notice && <p role="status" className="mt-3 text-xs text-muted-foreground">{notice}</p>}
     {preview && <div className="mt-4 rounded-lg border border-border p-3 text-sm">

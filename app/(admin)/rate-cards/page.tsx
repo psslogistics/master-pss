@@ -14,6 +14,7 @@ type ProviderAccount = { id: string; provider: string; account_name: string; sta
 export default function RateCardsPage() {
   const { clients } = useAdmin();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadInProgress = useRef(false);
   const [cards, setCards] = useState<RateCard[]>([]);
   const [clientId, setClientId] = useState("");
   const [accountCode, setAccountCode] = useState<AccountCode>("");
@@ -44,7 +45,8 @@ export default function RateCardsPage() {
   }, [clientId, accountsRetry]);
 
   const upload = async (validateOnly: boolean) => {
-    if (!clientId || !accountCode || accountsState !== "ready" || !file || saving || (!validateOnly && (!preview || preview.zeroLanes.length))) return;
+    if (!clientId || !accountCode || accountsState !== "ready" || !file || uploadInProgress.current || (!validateOnly && (!preview || preview.zeroLanes.length))) return;
+    uploadInProgress.current = true;
     setSaving(true); setNotice("");
     if (validateOnly) setPreview(null);
     try {
@@ -63,7 +65,7 @@ export default function RateCardsPage() {
       await load();
     } catch {
       setNotice("Unable to process the rate card. Recheck the saved list before retrying.");
-    } finally { setSaving(false); }
+    } finally { uploadInProgress.current = false; setSaving(false); }
   };
 
   const download = async (cardId: string) => {

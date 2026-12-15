@@ -43,7 +43,8 @@ const matrix = (fault) => ["From," + zones.join(","), ...zones.map((from, i) =>
 )].join("\n");
 async function upload(input, { preview = false, mime = "text/csv", account = "04" } = {}) {
   const form = new FormData();
-  form.set("clientId", "fixture"); form.set("accountCode", account);
+  form.set("clientId", "fixture");
+  if (account !== null) form.set("accountCode", account);
   form.set("file", new File([input], "synthetic." + (mime === "text/csv" ? "csv" : "pdf"), { type: mime }));
   if (preview) form.set("validateOnly", "true");
   return context.post({ formData: async () => form });
@@ -57,6 +58,14 @@ assert.equal(ready.body.preview.rows.find(r => r.origin_zone === "N1" && r.desti
 const standard = ["N1","N2","N3","N4","C1","C2","W1","W2","S1","S2","S3","S4","E1","E2","NE1","NE2"];
 const reversed = [...standard].reverse();
 const reorderedMatrix = ["From," + reversed.join(","), ...standard.map(from => [from, ...reversed.map(to => standard.indexOf(to) + 10)].join(","))].join("\n");
+for (const preview of [true, false]) {
+  for (const account of [null, "", "  "]) {
+    const noTarget = await upload(reorderedMatrix, { preview, account });
+    assert.equal(noTarget.status, 400, "omission must never select fallback");
+    assert.match(noTarget.body.error, /explicitly choose/);
+  }
+}
+assert.equal(writes.length, 0, "missing targets do not save files or touch the existing card");
 const labeled = await upload(reorderedMatrix, { preview: true, account: "other" });
 assert.equal(labeled.status, 200);
 assert.equal(labeled.body.preview.laneCount, 256);

@@ -414,7 +414,10 @@ export async function GET(request: Request) {
 
 export async function POST(request: Request) {
   const actor = await requireSuperAdmin();
-  const form = await request.formData(); const clientId = String(form.get("clientId") ?? ""); const rawAccountCode = String(form.get("accountCode") ?? "other").trim(); const accountCode = rawAccountCode === "04" || rawAccountCode === "08" || rawAccountCode.toLowerCase() === "other" ? rawAccountCode.toLowerCase() : rawAccountCode.toUpperCase().replace(/\s+/g, " "); const file = form.get("file");
+  const form = await request.formData(); const clientId = String(form.get("clientId") ?? "");
+  const target = form.get("accountCode");
+  if (typeof target !== "string" || !target.trim()) return NextResponse.json({ error: "Select a courier account or explicitly choose Standard B2B fallback." }, { status: 400 });
+  const rawAccountCode = target.trim(); const accountCode = rawAccountCode === "04" || rawAccountCode === "08" || rawAccountCode.toLowerCase() === "other" ? rawAccountCode.toLowerCase() : rawAccountCode.toUpperCase().replace(/\s+/g, " "); const file = form.get("file");
   if (!clientId || !/^(04|08|other|[A-Z0-9][A-Z0-9 ._-]{1,99})$/.test(accountCode) || !(file instanceof File)) return NextResponse.json({ error: "A client, provider account scope, and rate-card file are required." }, { status: 400 });
   if (!allowed.has(file.type) || file.size < 1 || file.size > MAX_BYTES) return NextResponse.json({ error: "Upload a PDF, CSV, or XLSX file up to 10 MB." }, { status: 400 });
   const normalized = await normalizeSource(file, accountCode);

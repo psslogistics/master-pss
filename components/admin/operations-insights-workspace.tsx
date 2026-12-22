@@ -11,6 +11,7 @@ import type { ShipmentReportRow } from "@/lib/shipment-report";
 
 type Report = { data?: { status: string; shipments: number }[]; details?: ShipmentReportRow[] };
 type TicketPage = { data?: WorkTicket[]; pagination?: { total: number; next_offset: number; has_more: boolean } };
+type TaskPage = { data?: WorkTask[]; pagination?: { offset: number; limit: number; total: number; has_more: boolean } };
 const fmt = (n: number) => n.toLocaleString("en-IN");
 const pct = (n: number | null) => n === null ? "—" : n.toFixed(1) + "%";
 const tableClass = "w-full min-w-[730px] text-left text-xs";
@@ -23,7 +24,7 @@ function ScoreTable({ title, label, rows, name }: { title: string; label: string
 export default function OperationsInsightsWorkspace({ performance = false }: { performance?: boolean }) {
   const { clients, employees, employeesLoading, employeeLoadError } = useAdmin();
   const [rows, setRows] = useState<ShipmentReportRow[] | null>(null);
-  const [work, setWork] = useState<{tickets:WorkTicket[];tasks:WorkTask[];ticketTotal:number;tasksMayBeLimited:boolean} | null>(null);
+  const [work, setWork] = useState<{tickets:WorkTicket[];tasks:WorkTask[];ticketTotal:number;taskTotal:number} | null>(null);
   const [error, setError] = useState("");
   const [workError,setWorkError] = useState("");
   const [loading,setLoading] = useState(true);
@@ -44,8 +45,21 @@ export default function OperationsInsightsWorkspace({ performance = false }: { p
     } catch (e) { setError(e instanceof Error ? e.message : "Shipment data unavailable."); }
     if (performance) {
       try {
-        const tasks = await pssApi<{data?:WorkTask[]}>("/v1/tasks",{cache:"no-store"});
-        if (!Array.isArray(tasks.data)) throw new Error("Incomplete task response.");
+        const tasks: WorkTask[] = []; const seenTasks = new Set<string>();
+        let taskOffset=0, taskTotal=0;
+        for (let i=0;i<20;i++) {
+          const page = await pssApi<TaskPage>(`/v1/tasks?limit=100&offset=${taskOffset}`,{cache:"no-store"});
+          if (!Array.isArray(page.data) || !page.pagination || !Number.isSafeInteger(page.pagination.total) || page.pagination.offset!==taskOffset) throw new Error("Incomplete task response; the paginated task service may not be deployed.");
+          if (i===0) taskTotal=page.pagination.total;
+          if (taskTotal!==page.pagination.total) throw new Error("Tasks changed during refresh. Please refresh.");
+          for (const task of page.data) {
+            if (seenTasks.has(task.id)) throw new Error("Task pages overlap. Please refresh.");
+            seenTasks.add(task.id); tasks.push(task);
+          }
+          if (!page.pagination.has_more) {if (tasks.length!==taskTotal) throw new Error("Incomplete task pages."); break;}
+          if (!page.data.length) throw new Error("Invalid task offset.");
+          taskOffset+=page.data.length;
+        }
         let offset=0, total=0; const tickets:WorkTicket[] = []; const seen = new Set<string>();
         // Bounded paging protects the Worker; explicitly disclose partial coverage.
         for (let i=0;i<20;i++) {
@@ -58,7 +72,7 @@ export default function OperationsInsightsWorkspace({ performance = false }: { p
           if (res.pagination.next_offset<=offset) throw new Error("Invalid ticket offset.");
           offset=res.pagination.next_offset;
         }
-        setWork({tickets,tasks:tasks.data,ticketTotal:total,tasksMayBeLimited:tasks.data.length>=100});
+        setWork({tickets,tasks,ticketTotal:total,taskTotal});
       } catch(e) {setWorkError(e instanceof Error ? e.message:"Workload data unavailable.");}
     }
     setLoading(false);
@@ -88,6 +102,6 @@ export default function OperationsInsightsWorkspace({ performance = false }: { p
       <ScoreTable title="Client shipment scorecard" label="Client" rows={scoreClients} name={id=>clients.find(c=>c.id===id)?.name??id}/><ScoreTable title="Courier shipment scorecard" label="Provider" rows={scoreCouriers} name={x=>x}/>
     </>}
     {!loading&&!sourceReady&&!error&&<EmptyState title="Report unavailable" description="Refresh to request the authenticated Worker report."/>}
-    {performance&&<section className={card}><h2 className="font-semibold mb-2">Employee workload scorecard</h2><p className="text-xs text-muted-foreground mb-3">Current ticket and task ownership, not attribution of historical productivity. Independent of shipment filters.</p>{workError&&<p role="alert" className="text-destructive text-sm">{workError}</p>}{employeeLoadError&&<p role="alert" className="text-destructive text-sm">Employee directory unavailable: {employeeLoadError}</p>}{work&&<><p className="text-xs text-muted-foreground mb-3">{work.tickets.length}/{work.ticketTotal} tickets loaded; {work.tasks.length} tasks loaded{work.tasksMayBeLimited?" (Worker caps tasks at 100; task counts are lower bounds)":""}. {employeesLoading?"Employee directory loading.":""}{work.tickets.length<work.ticketTotal?" Ticket counts are lower bounds.":""}</p><div className="overflow-x-auto"><table className={tableClass}><thead className="bg-muted text-muted-foreground"><tr>{["Employee","Current assigned clients","Open tickets","Attention","Closed tickets","Open tasks","Overdue tasks","Completed tasks","Cancelled tasks","Unknown tasks"].map(x=><th className="px-3 py-2" key={x}>{x}</th>)}</tr></thead><tbody className="divide-y divide-border">{workRows.map(r=><tr key={r.id}><th className="px-3 py-2 font-medium" scope="row">{r.name}</th>{[employeesLoading||employeeLoadError?"—":r.assignedClients,r.openTickets,r.attentionTickets,r.closedTickets,r.openTasks,r.overdueTasks,r.completedTasks,r.cancelledTasks,r.unknownTasks].map((x,i)=><td className="px-3 py-2" key={i}>{x}</td>)}</tr>)}</tbody></table></div><div className="mt-3 flex gap-3 text-sm"><Link className="text-primary underline" href="/support/tickets">Ticket desk</Link><Link className="text-primary underline" href="/tasks">Task oversight</Link><Link className="text-primary underline" href="/client-assignments">Client assignments</Link></div></>}</section>}
+    {performance&&<section className={card}><h2 className="font-semibold mb-2">Employee workload scorecard</h2><p className="text-xs text-muted-foreground mb-3">Current ticket and task ownership, not attribution of historical productivity. Independent of shipment filters.</p>{workError&&<p role="alert" className="text-destructive text-sm">{workError}</p>}{employeeLoadError&&<p role="alert" className="text-destructive text-sm">Employee directory unavailable: {employeeLoadError}</p>}{work&&<><p className="text-xs text-muted-foreground mb-3">{work.tickets.length}/{work.ticketTotal} tickets loaded; {work.tasks.length}/{work.taskTotal} tasks loaded{work.tasks.length<work.taskTotal?" (task counts are lower bounds)":""}. {employeesLoading?"Employee directory loading.":""}{work.tickets.length<work.ticketTotal?" Ticket counts are lower bounds.":""}</p><div className="overflow-x-auto"><table className={tableClass}><thead className="bg-muted text-muted-foreground"><tr>{["Employee","Current assigned clients","Open tickets","Attention","Closed tickets","Open tasks","Overdue tasks","Completed tasks","Cancelled tasks","Unknown tasks"].map(x=><th className="px-3 py-2" key={x}>{x}</th>)}</tr></thead><tbody className="divide-y divide-border">{workRows.map(r=><tr key={r.id}><th className="px-3 py-2 font-medium" scope="row">{r.name}</th>{[employeesLoading||employeeLoadError?"—":r.assignedClients,r.openTickets,r.attentionTickets,r.closedTickets,r.openTasks,r.overdueTasks,r.completedTasks,r.cancelledTasks,r.unknownTasks].map((x,i)=><td className="px-3 py-2" key={i}>{x}</td>)}</tr>)}</tbody></table></div><div className="mt-3 flex gap-3 text-sm"><Link className="text-primary underline" href="/support/tickets">Ticket desk</Link><Link className="text-primary underline" href="/tasks">Task oversight</Link><Link className="text-primary underline" href="/client-assignments">Client assignments</Link></div></>}</section>}
   </main>;
 }

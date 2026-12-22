@@ -1,6 +1,6 @@
 export type Address={name:string;line:string;city:string;state:string;pincode:string;phone:string;email?:string};
 export type Warehouse={id:string;client_id:string;name?:string;address?:string;city?:string;state?:string;pincode?:string;contact?:string;contact_name?:string;provider?:string;provider_account_id?:string;provider_status?:string;provider_reference?:string;provider_name?:string};
-export type Account={id:string;provider:string;account_name:string;eligible_for_booking?:boolean;enabled?:boolean;status?:string;activation_status?:string};
+export type Account={id:string;provider:string;account_name:string;eligible_for_booking?:boolean;eligible_for_pickup?:boolean;enabled?:boolean;status?:string;activation_status?:string};
 export type Box={length:string;width:string;height:string;quantity:string};
 export type BookingInput={clientId:string;accountId:string;warehouseId:string;origin:Address;destination:Address;orderId:string;invoiceReference:string;description:string;weight:string;pieces:string;value:string;boxes:Box[];risk:"owner"|"carrier";payment:"prepaid"|"cod"|"to_pay";appointment:boolean;csd:boolean;invoiceFiles:File[];ewayNo:string;ewayFile:File|null};
 export type Quote={quote_id:string;client_id:string;provider_account_id:string;total:number;chargeableWeightKg:number;serviceability_provenance?:string};
@@ -65,22 +65,21 @@ export async function bookingPayload(b:BookingInput,q:Quote) {
 }
 export type Candidate={id:string;awb?:string|null;lr_number?:string|null;pss_reference?:string|null;order_id?:string|null;pieces?:number;total_weight_kg?:number};
 export type Slot={date:string;slots:string[]};
-export type PickupInput={clientId:string;accountId:string;warehouseId:string;address:Address;date:string;window:string;mode:"manifested"|"standalone";ids:string[];awbs:string;pieces:string;weight:string;notes:string};
+export type PickupInput={clientId:string;accountId:string;warehouseId:string;address:Address;date:string;window:string;ids:string[];notes:string};
+export function pickupEligibleAccounts(rows:Account[]) {return rows.filter(a=>a.provider==="delhivery"&&a.eligible_for_pickup===true)}
 export function pickupQuery(p:PickupInput){return new URLSearchParams({client_id:p.clientId,provider:"delhivery",provider_account_id:p.accountId,pincode:p.address.pincode.trim(),...(p.warehouseId?{warehouse_id:p.warehouseId}:{}),pickup_line:p.address.line.trim(),city:p.address.city.trim(),state:p.address.state.trim()}).toString()}
 export function validatePickup(p:PickupInput,candidates:Candidate[],slots:Slot[]):string|null {
  if(!p.clientId||!p.accountId||!validAddress(p.address))return "Select client, account, and complete pickup contact details.";
  if(!slots.some(s=>s.date===p.date&&s.slots.includes(p.window)))return "Select a current requested date and time window.";
- if(p.mode==="manifested"){
-  const unique=new Set(p.ids);
-  if(!unique.size||unique.size!==p.ids.length||unique.size>100||!p.ids.every(id=>candidates.some(c=>c.id===id&&c.awb)))return "Select 1–100 eligible manifested shipments with an AWB.";
- }else if(!p.awbs.trim()||p.awbs.split(/[\s,]+/).filter(Boolean).length>100||!positive(p.pieces,10000)||!Number.isInteger(Number(p.pieces))||!positive(p.weight,100000))return "Enter AWB(s), positive whole pieces and total weight.";
+ const unique=new Set(p.ids);
+ if(!unique.size||unique.size!==p.ids.length||unique.size>100||!p.ids.every(id=>candidates.some(c=>c.id===id&&c.awb)))return "Select 1–100 eligible manifested shipments with an AWB.";
  return null;
 }
 export function pickupPayload(p:PickupInput,candidates:Candidate[],slots:Slot[]) {
  const issue=validatePickup(p,candidates,slots);if(issue)throw new Error(issue);
  const selected=candidates.filter(c=>p.ids.includes(c.id));
  const a=cleanAddress(p.address);
- return {client_id:p.clientId,provider:"delhivery",provider_account_id:p.accountId,warehouse_id:p.warehouseId||undefined,requested_date:p.date,requested_time_slot:p.window,pickup_address:a.line,pickup_line:a.line,contact_name:a.name,contact_phone:a.phone,contact_email:p.address.email?.trim()||undefined,city:a.city,state:a.state,pincode:a.pincode,country:"India",notes:p.notes.trim()||undefined,...(p.mode==="manifested"?{selection_mode:"manifested",shipment_ids:p.ids,pieces:selected.reduce((sum,c)=>sum+Number(c.pieces??0),0),total_weight_kg:selected.reduce((sum,c)=>sum+Number(c.total_weight_kg??0),0)}:{selection_mode:"standalone",awb_number:[...new Set(p.awbs.split(/[\s,]+/).filter(Boolean))],pieces:Number(p.pieces),total_weight_kg:Number(p.weight)})};
+ return {client_id:p.clientId,provider:"delhivery",provider_account_id:p.accountId,warehouse_id:p.warehouseId||undefined,requested_date:p.date,requested_time_slot:p.window,pickup_address:a.line,pickup_line:a.line,contact_name:a.name,contact_phone:a.phone,contact_email:p.address.email?.trim()||undefined,city:a.city,state:a.state,pincode:a.pincode,country:"India",notes:p.notes.trim()||undefined,selection_mode:"manifested",shipment_ids:p.ids,pieces:selected.reduce((sum,c)=>sum+Number(c.pieces??0),0),total_weight_kg:selected.reduce((sum,c)=>sum+Number(c.total_weight_kg??0),0)};
 }
 export function shipmentWeightLabel(raw:Record<string,unknown>) {
  const value=raw.weight_override_kg??raw.total_weight_kg;

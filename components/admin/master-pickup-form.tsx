@@ -2,8 +2,8 @@
 import { useEffect,useRef,useState } from "react";
 import { Field,Modal,inputClass } from "@/components/admin/ui";
 import { pssApi } from "@/lib/pss-api";
-import { addressForWarehouse,emptyAddress,exactWarehouses,pickupPayload,pickupQuery,validAddress,validatePickup,uncertainOperation,type Account,type Candidate,type PickupInput,type Slot,type Warehouse } from "@/lib/master-operations";
-const initial=():PickupInput=>({clientId:"",accountId:"",warehouseId:"",address:emptyAddress(),date:"",window:"",mode:"manifested",ids:[],awbs:"",pieces:"1",weight:"",notes:""});
+import { addressForWarehouse,emptyAddress,exactWarehouses,pickupPayload,pickupQuery,pickupEligibleAccounts,validAddress,validatePickup,uncertainOperation,type Account,type Candidate,type PickupInput,type Slot,type Warehouse } from "@/lib/master-operations";
+const initial=():PickupInput=>({clientId:"",accountId:"",warehouseId:"",address:emptyAddress(),date:"",window:"",ids:[],notes:""});
 const message=(e:unknown,fallback:string)=>e instanceof Error?e.message:fallback;
 type Props={clients:{id:string;name:string;status?:string}[];onClose():void;onSaved(notice:string):void};
 export default function MasterPickupForm({clients,onClose,onSaved}:Props){
@@ -38,7 +38,7 @@ export default function MasterPickupForm({clients,onClose,onSaved}:Props){
    let current=true;
    Promise.all([pssApi<{data:Account[]}>(`/v1/provider-account-policies?client_id=${encodeURIComponent(input.clientId)}`,{cache:"no-store"}),pssApi<{data:Warehouse[]}>(`/v1/warehouses?client_id=${encodeURIComponent(input.clientId)}&limit=200`,{cache:"no-store"})]).then(([a,w])=>{
      if(!current)return;if(!Array.isArray(a.data)||!Array.isArray(w.data))throw Error("Incomplete pickup configuration.");
-     setAccounts(a.data.filter(x=>x.provider==="delhivery"&&x.eligible_for_booking===true));setWarehouses(w.data.filter(x=>x.client_id===input.clientId));setLoadedClient(input.clientId);setLookupError("");
+     setAccounts(pickupEligibleAccounts(a.data));setWarehouses(w.data.filter(x=>x.client_id===input.clientId));setLoadedClient(input.clientId);setLookupError("");
    }).catch(e=>{if(current){setAccounts([]);setWarehouses([]);setLoadedClient(input.clientId);setLookupError(message(e,"Pickup configuration unavailable."));}});
    return()=>{current=false};
  },[input.clientId,lookupRetry]);
@@ -58,8 +58,8 @@ export default function MasterPickupForm({clients,onClose,onSaved}:Props){
  },[currentKey,availabilityRetry]);
  function clearAvailability(){setAvailabilityKey("");setCandidates([]);setSlots([]);setAvailabilityError("");setAvailabilityRetry(n=>n+1);attempt.current=""}
  function selectClient(clientId:string){setInput({...initial(),clientId});setLoadedClient("");setLookupError("");setAccounts([]);setWarehouses([]);clearAvailability()}
- function selectAccount(accountId:string){setInput(v=>({...v,accountId,warehouseId:"",address:emptyAddress(),date:"",window:"",ids:[],awbs:""}));clearAvailability()}
- function selectWarehouse(id:string){const found=readyWarehouses.find(w=>w.id===id);setInput(v=>({...v,warehouseId:found?.id??"",address:found?addressForWarehouse(found):emptyAddress(),date:"",window:"",ids:[],awbs:""}));clearAvailability()}
+ function selectAccount(accountId:string){setInput(v=>({...v,accountId,warehouseId:"",address:emptyAddress(),date:"",window:"",ids:[]}));clearAvailability()}
+ function selectWarehouse(id:string){const found=readyWarehouses.find(w=>w.id===id);setInput(v=>({...v,warehouseId:found?.id??"",address:found?addressForWarehouse(found):emptyAddress(),date:"",window:"",ids:[]}));clearAvailability()}
  const chosen=currentCandidates.filter(c=>input.ids.includes(c.id));
  const valid=validatePickup(input,currentCandidates,currentSlots);
  async function submit(){
@@ -87,7 +87,7 @@ export default function MasterPickupForm({clients,onClose,onSaved}:Props){
     setError(message(e,"Pickup request could not be confirmed.")+(unknown?" Check the pickup register before making another request.":""));
   }finally{lock.current=false;setBusy(false)}
  }
- return <Modal open onClose={()=>{if(!lock.current)onClose()}} title="Schedule Delhivery pickup" description="Select booked shipments from the same pickup location and courier account, or enter explicit AWBs. Requested windows are not a carrier guarantee." size="lg">
+ return <Modal open onClose={()=>{if(!lock.current)onClose()}} title="Schedule Delhivery pickup" description="Select booked shipments from the same pickup location and courier account. Requested windows are not a carrier guarantee." size="lg">
  {error&&<p role="alert" className="bg-destructive/10 text-destructive rounded p-3 text-sm">{error}</p>}
  <form onSubmit={e=>{e.preventDefault();void submit()}} className="space-y-4">
  <fieldset disabled={busy||uncertain} className="space-y-4">
@@ -96,8 +96,7 @@ export default function MasterPickupForm({clients,onClose,onSaved}:Props){
  <fieldset disabled={!!input.warehouseId} className="grid gap-3 sm:grid-cols-2">{(["name","line","city","state","pincode","phone","email"] as const).map(k=><Field key={k} label={{name:"Pickup contact",line:"Pickup address",city:"City",state:"State",pincode:"PIN code",phone:"Phone",email:"Email (optional)"}[k]}><input required={k!=="email"} className={inputClass} value={input.address[k]??""} onChange={e=>{const val=k==="pincode"?e.target.value.replace(/\D/g,"").slice(0,6):e.target.value;setInput(v=>({...v,address:{...v.address,[k]:val},date:"",window:"",ids:[]}));clearAvailability()}}/></Field>)}</fieldset>
  <div className="grid gap-3 sm:grid-cols-2"><Field label="Pickup date"><select required disabled={availabilityLoading||!currentSlots.length} value={input.date} className={inputClass} onChange={e=>{setInput(v=>({...v,date:e.target.value,window:""}));attempt.current=""}}><option value="">Choose request date</option>{currentSlots.map(d=><option key={d.date}>{d.date}</option>)}</select></Field><Field label="Requested pickup window"><select required disabled={!input.date||availabilityLoading} value={input.window} className={inputClass} onChange={e=>set("window",e.target.value)}><option value="">Choose window</option>{currentSlots.find(s=>s.date===input.date)?.slots.map(s=><option key={s}>{s}</option>)}</select></Field></div>
  {availabilityLoading&&<p role="status" className="text-xs">Checking current pickup candidates and requested windows…</p>}{availabilityError&&<p role="alert" className="text-destructive text-sm">{availabilityError} <button type="button" className="underline" onClick={()=>{setAvailabilityKey("");setAvailabilityRetry(r=>r+1)}}>Retry</button></p>}
- <Field label="Pickup selection mode"><select className={inputClass} value={input.mode} onChange={e=>setInput(v=>({...v,mode:e.target.value as PickupInput["mode"],ids:[],awbs:""}))}><option value="manifested">Manifested shipments (recommended)</option><option value="standalone">Enter AWB(s) directly</option></select></Field>
- {input.mode==="manifested"?<section className="rounded border p-3 max-h-64 overflow-auto"><h3 className="font-semibold text-sm">Eligible booked shipments ({currentCandidates.length} loaded)</h3>{currentCandidates.length?currentCandidates.map(c=><label className="flex gap-2 mt-2 text-sm" key={c.id}><input type="checkbox" disabled={input.ids.length>=100&&!input.ids.includes(c.id)} checked={input.ids.includes(c.id)} onChange={e=>set("ids",e.target.checked?[...input.ids,c.id]:input.ids.filter(id=>id!==c.id))}/><span>{c.pss_reference||c.order_id||c.id} · AWB {c.awb} · {c.pieces??"?"} boxes, {c.total_weight_kg??"?"} kg</span></label>):<p className="text-sm text-muted-foreground mt-2">Choose a complete pickup address and account. No eligible shipments were returned for the current selection yet.</p>}<p className="mt-3 text-xs">Selected {chosen.length}: {chosen.reduce((n,c)=>n+Number(c.pieces??0),0)} pieces · {chosen.reduce((n,c)=>n+Number(c.total_weight_kg??0),0)} kg. Worker recalculates linked totals before submission.</p></section>:<div className="grid gap-3 sm:grid-cols-2"><Field label="Existing Delhivery AWBs (comma/space separated)"><input required className={inputClass} value={input.awbs} onChange={e=>set("awbs",e.target.value)}/></Field><Field label="Pieces"><input required className={inputClass} type="number" min="1" value={input.pieces} onChange={e=>set("pieces",e.target.value)}/></Field><Field label="Total weight (kg)"><input required className={inputClass} type="number" min="0.1" step="any" value={input.weight} onChange={e=>set("weight",e.target.value)}/></Field></div>}
+ <section className="rounded border p-3 max-h-64 overflow-auto"><h3 className="font-semibold text-sm">Eligible booked shipments ({currentCandidates.length} loaded)</h3>{currentCandidates.length?currentCandidates.map(c=><label className="flex gap-2 mt-2 text-sm" key={c.id}><input type="checkbox" disabled={input.ids.length>=100&&!input.ids.includes(c.id)} checked={input.ids.includes(c.id)} onChange={e=>set("ids",e.target.checked?[...input.ids,c.id]:input.ids.filter(id=>id!==c.id))}/><span>{c.pss_reference||c.order_id||c.id} · AWB {c.awb} · {c.pieces??"?"} boxes, {c.total_weight_kg??"?"} kg</span></label>):<p className="text-sm text-muted-foreground mt-2">Choose a complete pickup address and account. No eligible shipments were returned for the current selection yet.</p>}<p className="mt-3 text-xs">Selected {chosen.length}: {chosen.reduce((n,c)=>n+Number(c.pieces??0),0)} pieces · {chosen.reduce((n,c)=>n+Number(c.total_weight_kg??0),0)} kg. Worker recalculates linked totals before submission.</p></section>
  <Field label="Notes (optional)"><textarea className="rounded-lg border border-input p-2 w-full" maxLength={2000} value={input.notes} onChange={e=>set("notes",e.target.value)}/></Field>
  </fieldset>
  <p className="text-xs text-muted-foreground">Pickup scheduling requires the same account and physical pickup address. The courier can accept or reschedule the selected request window.</p>

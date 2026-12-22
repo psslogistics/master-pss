@@ -2,7 +2,7 @@
 import { useEffect,useRef,useState } from "react";
 import { Field,Modal,inputClass } from "@/components/admin/ui";
 import { pssApi } from "@/lib/pss-api";
-import { addressForWarehouse,emptyAddress,exactWarehouses,pickupPayload,pickupQuery,validAddress,validatePickup,type Account,type Candidate,type PickupInput,type Slot,type Warehouse } from "@/lib/master-operations";
+import { addressForWarehouse,emptyAddress,exactWarehouses,pickupPayload,pickupQuery,validAddress,validatePickup,uncertainOperation,type Account,type Candidate,type PickupInput,type Slot,type Warehouse } from "@/lib/master-operations";
 const initial=():PickupInput=>({clientId:"",accountId:"",warehouseId:"",address:emptyAddress(),date:"",window:"",mode:"manifested",ids:[],awbs:"",pieces:"1",weight:"",notes:""});
 const message=(e:unknown,fallback:string)=>e instanceof Error?e.message:fallback;
 type Props={clients:{id:string;name:string;status?:string}[];onClose():void;onSaved(notice:string):void};
@@ -81,8 +81,7 @@ export default function MasterPickupForm({clients,onClose,onSaved}:Props){
     if(r.ok!==true||!r.data?.id)throw Error("The response did not confirm a pickup reference.");
     onSaved(`Pickup ${r.data.id} recorded with status ${r.data.status??"unknown"}${r.data.provider_reference?" · courier reference "+r.data.provider_reference:" · carrier reference not yet returned"}.`);
   }catch(e){
-    const status=e&&typeof e==="object"&&"status" in e?Number(e.status):0;
-    const unknown=posted&&(!status||status===408||status>=500);
+    const unknown=posted&&uncertainOperation(e);
     if(unknown)setUncertain(true);
     else attempt.current="";
     setError(message(e,"Pickup request could not be confirmed.")+(unknown?" Check the pickup register before making another request.":""));

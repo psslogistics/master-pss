@@ -100,3 +100,10 @@ export function providerPdfCopies(value:unknown,depth=0):Uint8Array[]{
  });
  return direct.length?direct:Object.values(record).flatMap(v=>providerPdfCopies(v,depth+1));
 }
+
+export function uncertainOperation(error:unknown) {
+ if(!error||typeof error!=="object"||!("status" in error))return true;
+ const status=Number(error.status);
+ const code="code" in error?String(error.code??""):"";
+ return !status||status===408||status>=500||/^(BOOKING_IN_PROGRESS|BILLING_FAILED|BILLING_DEFERRED|PROVIDER_TIMEOUT|PROVIDER_REQUEST_FAILED|PICKUP_IN_PROGRESS)$/.test(code);
+}

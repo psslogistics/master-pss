@@ -4,12 +4,11 @@ import Link from "next/link";
 import { Check,RefreshCw,Truck } from "lucide-react";
 import { Field,inputClass,StatusBadge } from "@/components/admin/ui";
 import { pssApi } from "@/lib/pss-api";
-import { addressForWarehouse,bookingPayload,emptyAddress,emptyBox,exactWarehouses,matchingQuote,matchingWarehouse,preflightPayload,quotePayload,validateBooking,type Account,type Address,type BookingInput,type Quote,type Warehouse } from "@/lib/master-operations";
+import { addressForWarehouse,bookingPayload,emptyAddress,emptyBox,exactWarehouses,matchingQuote,matchingWarehouse,preflightPayload,quotePayload,validateBooking,uncertainOperation,type Account,type Address,type BookingInput,type Quote,type Warehouse } from "@/lib/master-operations";
 type Props={clients:{id:string;name:string;status?:string}[]};
 const initial=():BookingInput=>({clientId:"",accountId:"",warehouseId:"",origin:emptyAddress(),destination:emptyAddress(),orderId:"",invoiceReference:"",description:"",weight:"",pieces:"1",value:"",boxes:[emptyBox()],risk:"owner",payment:"prepaid",appointment:false,csd:false,invoiceFiles:[],ewayNo:"",ewayFile:null});
 const panel="rounded-xl border border-border bg-card p-4";
 const errorText=(e:unknown,otherwise:string)=>e instanceof Error?e.message:otherwise;
-const ambiguous=(e:unknown)=>!(e&&typeof e==="object"&&"status" in e)||Number((e as {status?:number}).status)>=500||Number((e as {status?:number}).status)===408;
 export function PartyFields({label,value,change,disabled=false}:{label:string;value:Address;change(v:Address):void;disabled?:boolean}) {
  return <section className={panel}><h2 className="font-semibold mb-3">{label}</h2><fieldset disabled={disabled} className="grid gap-3 sm:grid-cols-2">{(["name","line","city","state","pincode","phone","email"] as const).map(k=><Field key={k} label={{name:"Contact name",line:"Complete address",city:"City",state:"State",pincode:"PIN code",phone:"Phone",email:"Email (optional)"}[k]}><input className={inputClass} type={k==="email"?"email":"text"} required={k!=="email"} value={value[k]??""} onChange={e=>change({...value,[k]:k==="pincode"?e.target.value.replace(/\D/g,"").slice(0,6):e.target.value})}/></Field>)}</fieldset></section>;
 }
@@ -85,7 +84,7 @@ export default function MasterBookingWorkspace({clients}:Props){
    if(response.ok!==true||!response.data?.id)throw Error("Booking response did not confirm a shipment reference.");
    setResult(response.data);
   }catch(e){
-   const unknown=posted&&ambiguous(e);if(unknown)setUncertain(true);
+   const unknown=posted&&uncertainOperation(e);if(unknown)setUncertain(true);
    setError(errorText(e,"Booking could not be confirmed.")+(unknown?" The outcome may be uncertain. Check the existing shipment register before another attempt.":""));
   }finally{lock.current=false;setBusy(false)}
  }

@@ -91,3 +91,27 @@ export function scoreCurrentWork(tickets: WorkTicket[], tasks: WorkTask[], now: 
   }
   return counts;
 }
+
+export async function readTaskScorecardPages(readPage: (offset:number)=>Promise<{data?:WorkTask[];pagination?:{offset:number;limit:number;total:number;has_more:boolean}}>, maxPages=20) {
+  const tasks: WorkTask[] = []; const seen = new Set<string>();
+  let offset=0, total=0;
+  for(let i=0;i<maxPages;i++) {
+    const page=await readPage(offset);
+    const meta=page.pagination;
+    if(!Array.isArray(page.data)||!meta||!Number.isSafeInteger(meta.total)||meta.total<0||meta.offset!==offset||typeof meta.has_more!=="boolean"||!Number.isSafeInteger(meta.limit)||meta.limit<1||page.data.length>meta.limit)throw new Error("Incomplete task response; the paginated task service may not be deployed.");
+    if(i===0)total=meta.total;
+    if(total!==meta.total)throw new Error("Tasks changed during refresh. Please refresh.");
+    for(const task of page.data) {
+      if(typeof task.id!=="string"||!task.id||seen.has(task.id))throw new Error("Task pages overlap or contain invalid records. Please refresh.");
+      seen.add(task.id);tasks.push(task);
+    }
+    if(tasks.length>total)throw new Error("Incomplete task pages.");
+    if(!meta.has_more) {
+      if(tasks.length!==total)throw new Error("Incomplete task pages.");
+      break;
+    }
+    if(!page.data.length||tasks.length>=total)throw new Error("Invalid task offset.");
+    offset+=page.data.length;
+  }
+  return {tasks,total};
+}

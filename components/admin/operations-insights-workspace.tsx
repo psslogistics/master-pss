@@ -6,7 +6,7 @@ import { RefreshCw } from "lucide-react";
 import { useAdmin } from "@/components/admin/admin-provider";
 import { pssApi } from "@/lib/pss-api";
 import { inputClass, EmptyState } from "@/components/admin/ui";
-import { filterInsights, indiaBookingDay, normalizedStatus, scoreCurrentWork, scoreShipments, segmentShipments, type WorkTask, type WorkTicket, type Score } from "@/lib/operations-insights";
+import { filterInsights, indiaBookingDay, normalizedStatus, readTaskScorecardPages, scoreCurrentWork, scoreShipments, segmentShipments, type WorkTask, type WorkTicket, type Score } from "@/lib/operations-insights";
 import type { ShipmentReportRow } from "@/lib/shipment-report";
 
 type Report = { data?: { status: string; shipments: number }[]; details?: ShipmentReportRow[] };
@@ -45,21 +45,7 @@ export default function OperationsInsightsWorkspace({ performance = false }: { p
     } catch (e) { setError(e instanceof Error ? e.message : "Shipment data unavailable."); }
     if (performance) {
       try {
-        const tasks: WorkTask[] = []; const seenTasks = new Set<string>();
-        let taskOffset=0, taskTotal=0;
-        for (let i=0;i<20;i++) {
-          const page = await pssApi<TaskPage>(`/v1/tasks?limit=100&offset=${taskOffset}`,{cache:"no-store"});
-          if (!Array.isArray(page.data) || !page.pagination || !Number.isSafeInteger(page.pagination.total) || page.pagination.offset!==taskOffset) throw new Error("Incomplete task response; the paginated task service may not be deployed.");
-          if (i===0) taskTotal=page.pagination.total;
-          if (taskTotal!==page.pagination.total) throw new Error("Tasks changed during refresh. Please refresh.");
-          for (const task of page.data) {
-            if (seenTasks.has(task.id)) throw new Error("Task pages overlap. Please refresh.");
-            seenTasks.add(task.id); tasks.push(task);
-          }
-          if (!page.pagination.has_more) {if (tasks.length!==taskTotal) throw new Error("Incomplete task pages."); break;}
-          if (!page.data.length) throw new Error("Invalid task offset.");
-          taskOffset+=page.data.length;
-        }
+        const {tasks,total:taskTotal}=await readTaskScorecardPages(offset=>pssApi<TaskPage>(`/v1/tasks?limit=100&offset=${offset}`,{cache:"no-store"}));
         let offset=0, total=0; const tickets:WorkTicket[] = []; const seen = new Set<string>();
         // Bounded paging protects the Worker; explicitly disclose partial coverage.
         for (let i=0;i<20;i++) {

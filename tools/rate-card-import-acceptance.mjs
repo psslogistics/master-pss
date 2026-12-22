@@ -143,6 +143,24 @@ standardWithoutHeader.push(alternateOrigin.join(','));
 assert.equal((await upload(standardWithoutHeader.join('\n'), { preview: true, account: "other" })).status, 400);
 assert.equal((await upload(matrix("0x15"), { preview: true })).status, 400, "a hex literal is not a decimal tariff");
 assert.equal((await upload(matrix("2.1e1"), { preview: true })).status, 200, "decimal exponent formats remain supported");
+const numericHeader = ["", ...standard.map((_, i) => i)].join(",");
+const numericRows = standard.map((_, i) => [i, ...standard.map((_, j) => 100 + i * 16 + j)].join(","));
+const numericUpload = (rows, preview = true) => upload([numericHeader, ...rows].join("\n"), { preview, account: "other" });
+const indexed = await numericUpload([...numericRows].reverse().concat(numericRows[4], "4,999", "fsc,Fuel,%age,15"));
+assert.equal(indexed.status, 200);
+assert.equal(indexed.body.preview.laneCount, 256);
+assert.equal(indexed.body.preview.rows.find(r => r.origin_zone === "N1" && r.destination_zone === "N2").rate_per_kg, 101);
+assert.equal(indexed.body.preview.sourceReview.terms.find(row => row.key === "fuel").extracted.amount, 15);
+const alteredIndex = numericRows[4].split(",");
+alteredIndex[2] = "999";
+for (const preview of [true, false]) {
+  const conflict = await numericUpload(numericRows.concat(alteredIndex.join(",")), preview);
+  assert.equal(conflict.status, 400);
+  assert.match(conflict.body.error, /conflicting or incomplete rate matrices/i);
+}
+for (const origin of ["", "0x0", "0e0", "0.0"]) {
+  assert.equal((await numericUpload([numericRows[0].replace(/^0,/, origin + ","), ...numericRows.slice(1)])).status, 400);
+}
 assert.equal(writes.length, 0, "preview never writes");
 for (const invalid of ["", "not-a-number", "-4"]) {
   assert.equal((await upload(matrix(invalid))).status, 400);

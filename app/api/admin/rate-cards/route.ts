@@ -49,22 +49,29 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
   const zones = zonesFor(accountCode);
   // Explicit destination labels take precedence over positional formats.
   const headerIndex = rows.findIndex((row) => zones.filter((zone) => row.some((cell) => cell.trim() === zone)).length >= Math.min(3, zones.length));
-  const indexedRows = headerIndex < 0 && zones.length === STANDARD_ZONES.length
-    ? rows.filter((row) => {
-        if (row.length < zones.length + 1) return false;
-        const origin = Number(String(row[0] ?? "").trim());
-        return Number.isInteger(origin) && origin >= 0 && origin < zones.length && row.slice(1, zones.length + 1).every((cell) => {
-          return requiredRate(cell) !== null;
-        });
-      })
-    : [];
-  if (indexedRows.length === zones.length && new Set(indexedRows.map((row) => Number(String(row[0]).trim()))).size === zones.length) {
-    const orderedRows = [...indexedRows].sort((a, b) => Number(String(a[0]).trim()) - Number(String(b[0]).trim()));
-    return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
-      origin_zone: origin,
-      destination_zone: destination,
-      rate_per_kg: requiredRate(orderedRows[rowIndex][columnIndex + 1])!,
-    })));
+  // Positional B2B matrices use decimal origin indexes in the standard
+  // zone order. Scan all complete rows so a later conflicting repeat cannot
+  // be hidden by the optional numeric column header.
+  if (headerIndex < 0 && zones.length === STANDARD_ZONES.length) {
+    const indexedRows = new Map<number, number[]>();
+    for (const row of rows) {
+      const index = row[0]?.trim() ?? "";
+      if (!/^\d+$/.test(index) || row.length < zones.length + 1) continue;
+      const origin = Number(index);
+      if (!Number.isSafeInteger(origin) || origin >= zones.length) continue;
+      const rates = row.slice(1, zones.length + 1).map(requiredRate);
+      if (rates.some(rate => rate === null)) continue;
+      const prior = indexedRows.get(origin);
+      if (prior && rates.some((rate, i) => rate !== prior[i])) throw new Error(MATRIX_CONFLICT);
+      indexedRows.set(origin, rates as number[]);
+    }
+    if (indexedRows.size === zones.length) {
+      return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
+        origin_zone: origin,
+        destination_zone: destination,
+        rate_per_kg: indexedRows.get(rowIndex)![columnIndex],
+      })));
+    }
   }
   if (headerIndex < 0 && zones.length === STANDARD_ZONES.length) {
     const unlabelledDestinationRows = new Map<string, number[]>();
@@ -85,20 +92,6 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
       })));
     }
   }
-  // The supplied XLSX cards use numeric row/column indexes (0..15) rather
-  // than repeating the zone labels. Those indexes follow the standard B2B
-  // zone order used by the pricing engine.
-  const indexedHeader = rows.findIndex((row) => zones.length === STANDARD_ZONES.length && row.length >= zones.length + 1 && !String(row[0] ?? "").trim() && row.slice(1, zones.length + 1).every((cell, index) => String(cell).trim() === String(index)));
-  if (headerIndex < 0 && indexedHeader >= 0) {
-    const matrixRows = rows.slice(indexedHeader + 1, indexedHeader + 1 + zones.length);
-    if (matrixRows.length !== zones.length || !matrixRows.every((row, index) => String(row[0]).trim() === String(index) && row.length >= zones.length + 1)) return null;
-    const indexedMatrix = zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => {
-      const value = requiredRate(matrixRows[rowIndex][columnIndex + 1]);
-      return { origin_zone: origin, destination_zone: destination, rate_per_kg: value };
-    }));
-    return indexedMatrix.every((row) => row.rate_per_kg !== null) ? indexedMatrix as MatrixRow[] : null;
-  }
-
   if (headerIndex < 0) return null;
   const header = rows[headerIndex];
   const columns = new Map<string, number>();

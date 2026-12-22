@@ -1,7 +1,7 @@
 export const draftTargets = {
   workflow: ["ticket-sla","booking-retry","provider-references","billing-deferred","provider-weight","tracking-refresh","pickup-refresh","new-process"],
   notifications: ["shipments","operations","finance","support","other-event"],
-  channels: ["email","whatsapp","sms"],
+  channels: ["email"],
   settings: ["retention-policy","report-timezone","wallet-approval","operational-alerts","other-settings"],
 } as const;
 export type DraftModule = keyof typeof draftTargets;

@@ -716,7 +716,7 @@ function metrics(href: string, clients: ClientSummary[], rows: Row[] = [], ticke
 
 function emptyStateCopy(href: string, query: string, filter: string) {
   if (query.trim() || filter !== "All") return { title: "No matching records", description: "Clear the search or filter to view all production records." };
-  if (href === "/integrations/channels") return { title: "No communication provider configured", description: "Email, WhatsApp, and SMS delivery remain unavailable until a production provider and sender credentials are configured." };
+  if (href === "/integrations/channels") return { title: "No communication provider configured", description: "External report delivery is email-only and requires a configured production email provider and approved sender." };
   if (href.includes("workflow-rules")) return { title: "Workflow rules are unavailable", description: "A production rule engine is not connected, so this workspace cannot create or run rules." };
   if (href.includes("notification-rules")) return { title: "Notification routing is unavailable", description: "Production event subscriptions and notification routing are not connected." };
   if (href.includes("scheduled-jobs")) return { title: "Scheduled job controls are unavailable", description: "The production scheduler registry and run controls are not connected." };

@@ -60,10 +60,10 @@ export function filterInsights(rows: ShipmentReportRow[], filters: { from: strin
 export type WorkTicket = { id: string; assigned_to_user_id?: string | null; status?: string | null; sla_due_at?: string | null; escalation_state?: string | null };
 export type WorkTask = { id: string; assigned_to_user_id?: string | null; status?: string | null; due_at?: string | null };
 export function scoreCurrentWork(tickets: WorkTicket[], tasks: WorkTask[], now: number) {
-  const counts = new Map<string, { openTickets: number; attentionTickets: number; closedTickets: number; openTasks: number; overdueTasks: number; completedTasks: number }>();
+  const counts = new Map<string, { openTickets: number; attentionTickets: number; closedTickets: number; openTasks: number; overdueTasks: number; completedTasks: number; cancelledTasks: number; unknownTasks: number }>();
   function row(owner: unknown) {
     const key = String(owner ?? "").trim() || "";
-    const count = counts.get(key) ?? { openTickets: 0, attentionTickets: 0, closedTickets: 0, openTasks: 0, overdueTasks: 0, completedTasks: 0 };
+    const count = counts.get(key) ?? { openTickets: 0, attentionTickets: 0, closedTickets: 0, openTasks: 0, overdueTasks: 0, completedTasks: 0, cancelledTasks: 0, unknownTasks: 0 };
     counts.set(key, count);
     return count;
   }
@@ -78,12 +78,16 @@ export function scoreCurrentWork(tickets: WorkTicket[], tasks: WorkTask[], now: 
   }
   for (const task of tasks) {
     const count = row(task.assigned_to_user_id);
-    if (normalizedStatus(task.status) === "completed") count.completedTasks++;
-    else {
+    const status = normalizedStatus(task.status);
+    if (status === "completed") count.completedTasks++;
+    else if (status === "cancelled" || status === "canceled") count.cancelledTasks++;
+    else if (["pending", "in_progress", "todo"].includes(status)) {
       count.openTasks++;
-      const deadline = utcMillis(task.due_at);
+      // Calendar-only due dates expire at the end of the selected IST day.
+      const due = String(task.due_at ?? "").trim();
+      const deadline = /^\d{4}-\d{2}-\d{2}$/.test(due) ? utcMillis(due+"T23:59:59.999+05:30") : utcMillis(due);
       if (deadline !== null && deadline < now) count.overdueTasks++;
-    }
+    } else count.unknownTasks++;
   }
   return counts;
 }

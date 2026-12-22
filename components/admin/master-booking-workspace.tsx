@@ -1,84 +1,109 @@
 "use client";
-
-import { useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, FileText, Package, Ruler, Upload } from "lucide-react";
-import { cn } from "@/lib/utils";
-import { StatusBadge, inputClass } from "@/components/admin/ui";
-
-type Props = {
-  clients: Array<{ id: string; name: string }>;
-  couriers: string[];
-  notice?: string | null;
-  busy?: boolean;
-  onSubmit(values: Record<string, string>): void;
-};
-
-export default function MasterBookingWorkspace({ clients, couriers, notice, busy, onSubmit }: Props) {
-  const [step, setStep] = useState(1);
-  const [documentMode, setDocumentMode] = useState<"invoice" | "challan">("invoice");
-  const [invoiceFiles, setInvoiceFiles] = useState<File[]>([]);
-  const [ewayFile, setEwayFile] = useState<File | null>(null);
-  const [validationError, setValidationError] = useState<string | null>(null);
-  const [dimensions, setDimensions] = useState<Array<{ length: string; width: string; height: string; boxCount: string }>>([{ length: "", width: "", height: "", boxCount: "" }]);
-  const invoiceRef = useRef<HTMLInputElement>(null);
-  const [values, setValues] = useState<Record<string, string>>({ client: clients[0]?.id ?? "", paymentMode: "Prepaid", country: "India", courier: couriers[0] ?? "" });
-  const setValue = (key: string, value: string) => setValues((current) => ({ ...current, [key]: value }));
-  const submit = async () => {
-    if (!invoiceFiles.length) {
-      setValidationError("Attach at least one invoice document before submitting the Delhivery booking.");
-      setStep(1);
-      return;
-    }
-    if (shipmentValue >= 50000 && (values.ewayBillNumber?.length !== 12 || !ewayFile)) {
-      setValidationError("For shipments valued at ₹50,000 or more, enter the 12-digit E-way Bill number and attach its document.");
-      setStep(1);
-      return;
-    }
-    setValidationError(null);
-    const invoiceDocuments = await Promise.all(invoiceFiles.map(async (file) => ({
-      name: file.name,
-      content_type: file.type || "application/octet-stream",
-      body_base64: await fileToBase64(file),
-    })));
-    const encoded = ewayFile ? await ewayFile.arrayBuffer().then((buffer) => {
-      const bytes = new Uint8Array(buffer); let binary = "";
-      for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]);
-      return btoa(binary);
-    }) : "";
-    onSubmit({ ...values, dimensions: JSON.stringify(dimensions), invoiceFiles: invoiceFiles.map((file) => file.name).join(","), invoiceDocuments: JSON.stringify(invoiceDocuments), documentMode, ewayBillName: ewayFile?.name ?? "", ewayBillContentType: ewayFile?.type ?? "", ewayBillBase64: encoded });
-  };
-  const shipmentValue = Number(values.value || 0);
-  const pieces = Number(values.pieces || 0);
-  const boxTotal = dimensions.reduce((sum, item) => sum + Number(item.boxCount || 0), 0);
-
-  return <div className="flex min-h-full w-full flex-col gap-5">
-    <header className="flex flex-col gap-4 border-b border-border/70 pb-5 xl:flex-row xl:items-end xl:justify-between">
-      <div><p className="text-[10px] font-bold uppercase tracking-[0.16em] text-primary">Shipment operations</p><h1 className="mt-1 text-2xl font-semibold tracking-[-0.035em]">B2B Orders</h1><p className="mt-1 max-w-3xl text-xs text-muted-foreground">Create, review, and submit Delhivery B2B shipments from the PSS panel.</p></div>
-      <StatusBadge tone="positive">Live API workspace</StatusBadge>
-    </header>
-    <section className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
-      <div className="border-b border-border/70 px-4 py-4 sm:px-6"><div className="flex flex-wrap items-center gap-2 text-xs font-semibold">{["Shipment details", "Documentation", "PSS service", "Review"].map((label, index) => <span key={label} className={cn("inline-flex items-center gap-2", index + 1 === step ? "text-primary" : index + 1 < step ? "text-foreground" : "text-muted-foreground")}><span className={cn("grid size-6 place-items-center rounded-full text-[11px]", index + 1 === step ? "bg-primary text-primary-foreground" : index + 1 < step ? "bg-emerald-500/15 text-emerald-700" : "bg-muted")}>{index + 1}</span>{label}{index < 3 && <span className="mx-1 text-muted-foreground/50">—</span>}</span>)}</div></div>
-      <div className="p-4 sm:p-6">
-        <input ref={invoiceRef} type="file" multiple accept=".pdf,.jpg,.jpeg,.png" className="hidden" onChange={(event) => setInvoiceFiles(Array.from(event.target.files ?? []))} />
-        {step === 1 && <>
-        <div className="grid gap-4 lg:grid-cols-2">
-          <Party title="Consignor" tone="amber" values={values} setValue={setValue} prefix="consignor" />
-          <Party title="Consignee" tone="emerald" values={values} setValue={setValue} prefix="consignee" />
-        </div>
-        <section className="mt-4 rounded-xl border border-border p-4"><div className="mb-3 flex items-center gap-2"><span className="grid size-7 place-items-center rounded-lg bg-primary/10 text-primary"><FileText className="size-3.5" /></span><div><h2 className="text-sm font-semibold">Shipment documentation</h2><p className="text-[11px] text-muted-foreground">Invoice and tax documents are sent with the Delhivery B2B booking.</p></div></div><div className="grid gap-3 sm:grid-cols-2"><Field label="Client"><select value={values.client ?? ""} onChange={(event) => setValue("client", event.target.value)} className={inputClass}><option value="">Select client</option>{clients.map((client) => <option key={client.id} value={client.id}>{client.name}</option>)}</select></Field><Field label="Order ID (optional)"><input className={inputClass} value={values.orderId ?? ""} onChange={(event) => setValue("orderId", event.target.value)} placeholder="Customer order ID" /></Field></div><button type="button" onClick={() => invoiceRef.current?.click()} className="mt-3 flex w-full items-center gap-2 rounded-lg border border-dashed border-primary/40 bg-primary/5 px-3 py-3 text-xs font-semibold text-primary"><Upload className="size-4" />{invoiceFiles.length ? `${invoiceFiles.length} invoice file(s) attached` : "Choose invoice files"}<span className="font-normal text-muted-foreground">PDF, JPG or PNG · max 10 MB each</span></button><div className="mt-3 grid gap-3 sm:grid-cols-2"><Field label="Invoice number"><input className={inputClass} value={values.invoiceNumber ?? ""} onChange={(event) => setValue("invoiceNumber", event.target.value)} placeholder="Invoice number" /></Field>{shipmentValue >= 50000 && <Field label="E-way bill number"><input className={inputClass} inputMode="numeric" maxLength={12} value={values.ewayBillNumber ?? ""} onChange={(event) => setValue("ewayBillNumber", event.target.value.replace(/\D/g, "").slice(0, 12))} placeholder="12 digits" /></Field>}</div>{shipmentValue >= 50000 && <label className="mt-3 flex cursor-pointer items-center gap-2 rounded-lg border border-dashed border-amber-500/40 bg-amber-500/5 px-3 py-3 text-xs font-semibold text-amber-800 dark:text-amber-200"><Upload className="size-4 text-primary" />{ewayFile ? ewayFile.name : "Attach E-way bill document"}<span className="font-normal text-muted-foreground">PDF, JPG or PNG · required for shipment value ₹50,000+</span><input type="file" accept=".pdf,.jpg,.jpeg,.png" className="hidden" onChange={(event) => setEwayFile(event.target.files?.[0] ?? null)} /></label>}</section>
-        <section className="mt-4 rounded-xl border border-border p-4"><div className="mb-3 flex items-center gap-2"><span className="grid size-7 place-items-center rounded-lg bg-primary/10 text-primary"><Package className="size-3.5" /></span><h2 className="text-sm font-semibold">Shipment details</h2></div><div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><Field label="Product description"><input className={inputClass} value={values.description ?? ""} onChange={(event) => setValue("description", event.target.value)} placeholder="Product description" /></Field><Field label="Weight (kg)"><input type="number" min="0.1" className={inputClass} value={values.weight ?? ""} onChange={(event) => setValue("weight", event.target.value)} placeholder="Weight" /></Field><Field label="Pieces / boxes"><input type="number" min="1" className={inputClass} value={values.pieces ?? ""} onChange={(event) => setValue("pieces", event.target.value)} placeholder="Pieces" /></Field><Field label="Shipment value (₹)"><input type="number" min="1" className={inputClass} value={values.value ?? ""} onChange={(event) => setValue("value", event.target.value)} placeholder="Value" /></Field></div><div className="mt-4 rounded-lg border border-border/70 p-3"><div className="flex items-center justify-between"><div><p className="text-xs font-semibold">Shipment dimensions</p><p className="mt-1 text-[11px] text-muted-foreground">Box count must equal Pieces / boxes.</p></div><Ruler className="size-4 text-primary" /></div>{dimensions.map((item, index) => <div key={index} className="mt-3 grid grid-cols-4 gap-2"><input className={inputClass} type="number" placeholder="Length" value={item.length} onChange={(event) => setDimensions((current) => current.map((row, i) => i === index ? { ...row, length: event.target.value } : row))} /><input className={inputClass} type="number" placeholder="Width" value={item.width} onChange={(event) => setDimensions((current) => current.map((row, i) => i === index ? { ...row, width: event.target.value } : row))} /><input className={inputClass} type="number" placeholder="Height" value={item.height} onChange={(event) => setDimensions((current) => current.map((row, i) => i === index ? { ...row, height: event.target.value } : row))} /><input className={inputClass} type="number" placeholder="Boxes" value={item.boxCount} onChange={(event) => setDimensions((current) => current.map((row, i) => i === index ? { ...row, boxCount: event.target.value } : row))} /></div>)}<div className="mt-3 flex items-center justify-between"><button type="button" onClick={() => setDimensions((current) => [...current, { length: "", width: "", height: "", boxCount: "" }])} className="rounded-lg border border-input px-3 py-2 text-xs font-semibold hover:bg-accent">Add dimension group</button><span className={cn("text-[11px]", pieces > 0 && boxTotal !== pieces ? "text-amber-600" : "text-muted-foreground")}>{boxTotal} of {pieces || 0} boxes</span></div></div>{shipmentValue >= 50000 && <p className="mt-3 text-[11px] text-amber-700">E-way bill will be required before submission.</p>}</section>
-        </>}
-        {step === 2 && <section className="mt-4 rounded-xl border border-border p-4"><div className="mb-3 flex items-center gap-2"><span className="grid size-7 place-items-center rounded-lg bg-primary/10 text-primary"><FileText className="size-3.5" /></span><div><h2 className="text-sm font-semibold">Documentation review</h2><p className="text-[11px] text-muted-foreground">Confirm invoice, challan, and E-way Bill details before selecting the courier service.</p></div></div><div className="grid grid-cols-2 gap-2 rounded-lg bg-muted/60 p-1"><button type="button" onClick={() => setDocumentMode("invoice")} className={cn("rounded-md px-3 py-2 text-xs font-semibold", documentMode === "invoice" ? "bg-background shadow-sm" : "text-muted-foreground")}>Invoice</button><button type="button" onClick={() => setDocumentMode("challan")} className={cn("rounded-md px-3 py-2 text-xs font-semibold", documentMode === "challan" ? "bg-background shadow-sm" : "text-muted-foreground")}>Delivery Challan</button></div>{documentMode === "invoice" ? <div className="mt-3 rounded-lg bg-muted/40 p-3 text-xs"><p className="font-semibold">{invoiceFiles.length ? `${invoiceFiles.length} invoice file(s) attached` : "No invoice file attached"}</p><p className="mt-1 text-muted-foreground">{values.invoiceNumber ? `Invoice number: ${values.invoiceNumber}` : "Invoice number not provided"}</p><button type="button" onClick={() => invoiceRef.current?.click()} className="mt-3 rounded-lg border border-input px-3 py-2 text-xs font-semibold">Replace invoice files</button></div> : <div className="mt-3 grid gap-3 sm:grid-cols-2"><Field label="Challan number"><input className={inputClass} value={values.challanNumber ?? ""} onChange={(event) => setValue("challanNumber", event.target.value)} placeholder="Challan number" /></Field><Field label="Challan date"><input type="date" className={inputClass} value={values.challanDate ?? ""} onChange={(event) => setValue("challanDate", event.target.value)} /></Field><Field label="Reason for transport"><input className={inputClass} value={values.challanReason ?? ""} onChange={(event) => setValue("challanReason", event.target.value)} placeholder="Reason for transport" /></Field><Field label="Challan value (₹)"><input type="number" className={inputClass} value={values.challanValue ?? ""} onChange={(event) => setValue("challanValue", event.target.value)} placeholder="Shipment value" /></Field></div>}<p className="mt-3 text-[11px] text-muted-foreground">A Delivery Challan is supplementary documentation; provide an invoice whenever Delhivery requires one.</p></section>}
-        {step === 3 && <section className="mt-4 rounded-xl border border-border p-4"><div className="mb-3 flex items-center gap-2"><span className="grid size-7 place-items-center rounded-lg bg-primary/10 text-primary"><Package className="size-3.5" /></span><div><h2 className="text-sm font-semibold">PSS service</h2><p className="text-[11px] text-muted-foreground">Choose the courier account and payment method.</p></div></div><div className="grid gap-3 sm:grid-cols-2"><Field label="Courier / account"><select value={values.courier ?? ""} onChange={(event) => setValue("courier", event.target.value)} className={inputClass}><option value="">Select courier</option>{couriers.map((courier) => <option key={courier} value={courier}>{courier}</option>)}</select></Field><Field label="Payment mode"><select value={values.paymentMode ?? "Prepaid"} onChange={(event) => setValue("paymentMode", event.target.value)} className={inputClass}><option>Prepaid</option><option>COD</option></select></Field>{values.paymentMode === "COD" && <Field label="COD amount (₹)"><input type="number" min="1" className={inputClass} value={values.codAmount ?? ""} onChange={(event) => setValue("codAmount", event.target.value)} placeholder="Amount to collect" /></Field>}</div></section>}
-        {step === 4 && <section className="mt-4 rounded-xl border border-border p-4"><div className="mb-4 flex items-center gap-2"><span className="grid size-7 place-items-center rounded-lg bg-primary/10 text-primary"><Check className="size-3.5" /></span><div><h2 className="text-sm font-semibold">Review booking</h2><p className="text-[11px] text-muted-foreground">Confirm the details before sending the booking request.</p></div></div><div className="grid gap-2 sm:grid-cols-2">{[["Consignor", values.consignor], ["Consignee", values.consignee], ["Route", `${values.consignorCity || "—"} → ${values.consigneeCity || "—"}`], ["Weight / pieces", `${values.weight || "—"} kg · ${values.pieces || "—"} box(es)`], ["Documentation", documentMode === "invoice" ? `${invoiceFiles.length} invoice file(s)${values.invoiceNumber ? ` · ${values.invoiceNumber}` : ""}` : "Delivery Challan"], ["E-way Bill", shipmentValue >= 50000 ? `${values.ewayBillNumber || "Number missing"}${ewayFile ? ` · ${ewayFile.name}` : " · document missing"}` : "Not required"], ["Courier / payment", `${values.courier || "—"} · ${values.paymentMode || "Prepaid"}`]].map(([label, value]) => <div key={label} className="rounded-lg bg-muted/40 p-3"><p className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">{label}</p><p className="mt-1 break-words text-sm font-medium">{value || "Not provided"}</p></div>)}</div></section>}
-        {validationError && <p role="alert" className="mt-4 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 dark:text-amber-200">{validationError}</p>}
-        {notice && <p role="status" className="mt-4 rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-xs text-primary">{notice}</p>}
-        <div className="mt-5 flex flex-col-reverse gap-3 border-t border-border/70 pt-4 sm:flex-row sm:items-center sm:justify-between"><button type="button" onClick={() => setStep((current) => Math.max(1, current - 1))} disabled={step === 1 || busy} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg border border-input px-4 text-xs font-semibold disabled:opacity-40"><ArrowLeft className="size-3.5" />Back</button>{step < 4 ? <button type="button" onClick={() => { if (step === 1 && !invoiceFiles.length) { setValidationError("Attach at least one invoice document before continuing."); return; } if (step === 1 && shipmentValue >= 50000 && (values.ewayBillNumber?.length !== 12 || !ewayFile)) { setValidationError("For shipments valued at ₹50,000 or more, enter the 12-digit E-way Bill number and attach its document."); return; } setValidationError(null); setStep((current) => current + 1); }} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-xs font-semibold text-primary-foreground">Continue <ArrowRight className="size-3.5" /></button> : <button type="button" onClick={submit} disabled={busy} className="inline-flex h-10 items-center justify-center gap-2 rounded-lg bg-primary px-5 text-xs font-semibold text-primary-foreground disabled:opacity-50"><Check className="size-3.5" />{busy ? "Submitting…" : "Submit booking"}</button>}</div>
-      </div>
-    </section>
-  </div>;
+import { useEffect,useRef,useState } from "react";
+import Link from "next/link";
+import { Check,RefreshCw,Truck } from "lucide-react";
+import { Field,inputClass,StatusBadge } from "@/components/admin/ui";
+import { pssApi } from "@/lib/pss-api";
+import { addressForWarehouse,bookingPayload,emptyAddress,emptyBox,exactWarehouses,matchingQuote,matchingWarehouse,preflightPayload,quotePayload,validateBooking,type Account,type Address,type BookingInput,type Quote,type Warehouse } from "@/lib/master-operations";
+type Props={clients:{id:string;name:string;status?:string}[]};
+const initial=():BookingInput=>({clientId:"",accountId:"",warehouseId:"",origin:emptyAddress(),destination:emptyAddress(),orderId:"",invoiceReference:"",description:"",weight:"",pieces:"1",value:"",boxes:[emptyBox()],risk:"owner",payment:"prepaid",appointment:false,csd:false,invoiceFiles:[],ewayNo:"",ewayFile:null});
+const panel="rounded-xl border border-border bg-card p-4";
+const errorText=(e:unknown,otherwise:string)=>e instanceof Error?e.message:otherwise;
+const ambiguous=(e:unknown)=>!(e&&typeof e==="object"&&"status" in e)||Number((e as {status?:number}).status)>=500||Number((e as {status?:number}).status)===408;
+export function PartyFields({label,value,change,disabled=false}:{label:string;value:Address;change(v:Address):void;disabled?:boolean}) {
+ return <section className={panel}><h2 className="font-semibold mb-3">{label}</h2><fieldset disabled={disabled} className="grid gap-3 sm:grid-cols-2">{(["name","line","city","state","pincode","phone","email"] as const).map(k=><Field key={k} label={{name:"Contact name",line:"Complete address",city:"City",state:"State",pincode:"PIN code",phone:"Phone",email:"Email (optional)"}[k]}><input className={inputClass} type={k==="email"?"email":"text"} required={k!=="email"} value={value[k]??""} onChange={e=>change({...value,[k]:k==="pincode"?e.target.value.replace(/\D/g,"").slice(0,6):e.target.value})}/></Field>)}</fieldset></section>;
 }
-
-function Field({ label, children }: { label: string; children: React.ReactNode }) { return <label className="space-y-1 text-[11px] font-semibold text-muted-foreground">{label}{children}</label>; }
-async function fileToBase64(file: File) { const buffer = await file.arrayBuffer(); const bytes = new Uint8Array(buffer); let binary = ""; for (let index = 0; index < bytes.length; index += 1) binary += String.fromCharCode(bytes[index]); return btoa(binary); }
-function Party({ title, tone, values, setValue, prefix }: { title: string; tone: "amber" | "emerald"; values: Record<string, string>; setValue(key: string, value: string): void; prefix: string }) { const color = tone === "amber" ? "bg-amber-500/10 text-amber-600" : "bg-emerald-500/10 text-emerald-600"; return <section className="rounded-xl border border-border p-4"><div className="mb-4 flex items-center justify-between"><h2 className="flex items-center gap-2 text-sm font-semibold"><span className={cn("grid size-7 place-items-center rounded-lg", color)}><Package className="size-3.5" /></span>{title}</h2><select className={cn(inputClass, "w-auto py-2 text-xs")} aria-label={`${title} saved address`}><option>Reuse saved</option></select></div><div className="grid gap-3 sm:grid-cols-2"><Field label={`${title} name`}><input className={inputClass} value={values[prefix] ?? ""} onChange={(event) => setValue(prefix, event.target.value)} placeholder={`${title} name`} /></Field><Field label="Phone"><input className={inputClass} value={values[`${prefix}Phone`] ?? ""} onChange={(event) => setValue(`${prefix}Phone`, event.target.value)} placeholder="10-digit mobile number" /></Field><Field label="Email (optional)"><input className={inputClass} value={values[`${prefix}Email`] ?? ""} onChange={(event) => setValue(`${prefix}Email`, event.target.value)} placeholder="Email address" /></Field><Field label="PIN code"><input className={inputClass} value={values[`${prefix}Pincode`] ?? ""} onChange={(event) => setValue(`${prefix}Pincode`, event.target.value)} placeholder="6-digit PIN code" /></Field><Field label="Address"><input className={cn(inputClass, "sm:col-span-2")} value={values[`${prefix}Address`] ?? ""} onChange={(event) => setValue(`${prefix}Address`, event.target.value)} placeholder="Full pickup/delivery address" /></Field><Field label="City"><input className={inputClass} value={values[`${prefix}City`] ?? ""} onChange={(event) => setValue(`${prefix}City`, event.target.value)} placeholder="City" /></Field><Field label="State"><input className={inputClass} value={values[`${prefix}State`] ?? ""} onChange={(event) => setValue(`${prefix}State`, event.target.value)} placeholder="State" /></Field></div></section>; }
+export default function MasterBookingWorkspace({clients}:Props){
+ const [input,setInput]=useState<BookingInput>(initial);
+ const [accounts,setAccounts]=useState<Account[]>([]);
+ const [warehouses,setWarehouses]=useState<Warehouse[]>([]);
+ const [loadedClient,setLoadedClient]=useState("");
+ const [lookupError,setLookupError]=useState("");
+ const [lookupRetry,setLookupRetry]=useState(0);
+ const [error,setError]=useState("");
+ const [busy,setBusy]=useState(false);
+ const [review,setReview]=useState<{q:Quote;payload:Awaited<ReturnType<typeof bookingPayload>>;attempt:string}|null>(null);
+ const [uncertain,setUncertain]=useState(false);
+ const [result,setResult]=useState<{id:string;status?:string;billing_settlement_mode?:string}|null>(null);
+ const lock=useRef(false);
+ const set=<K extends keyof BookingInput>(key:K,value:BookingInput[K])=>setInput(v=>({...v,[key]:value}));
+ const accountLoading=!!input.clientId&&loadedClient!==input.clientId;
+ const eligible=loadedClient===input.clientId?accounts:[];
+ const readyWarehouses=exactWarehouses(warehouses,input.clientId,input.accountId);
+ useEffect(()=>{
+  if(!input.clientId)return;
+  let valid=true;
+  Promise.all([
+   pssApi<{data:Account[]}>(`/v1/provider-account-policies?client_id=${encodeURIComponent(input.clientId)}`,{cache:"no-store"}),
+   pssApi<{data:Warehouse[]}>(`/v1/warehouses?client_id=${encodeURIComponent(input.clientId)}&limit=200`,{cache:"no-store"})
+  ]).then(([a,w])=>{if(!valid)return;if(!Array.isArray(a.data)||!Array.isArray(w.data))throw Error("Incomplete client account or warehouse data");setAccounts(a.data.filter(v=>v.provider==="delhivery"&&v.eligible_for_booking===true));setWarehouses(w.data.filter(v=>v.client_id===input.clientId));setLoadedClient(input.clientId);setLookupError("");})
+   .catch(e=>{if(!valid)return;setAccounts([]);setWarehouses([]);setLoadedClient(input.clientId);setLookupError(errorText(e,"Unable to load booking configuration."))});
+  return()=>{valid=false};
+ },[input.clientId,lookupRetry]);
+ const reset=()=>{setInput(initial());setLoadedClient("");setReview(null);setResult(null);setError("");setUncertain(false)};
+ const selectClient=(id:string)=>{setInput({...initial(),clientId:id});setLoadedClient("");setAccounts([]);setWarehouses([]);setLookupError("");setError("")};
+ const selectAccount=(id:string)=>{setInput(v=>({...v,accountId:id,warehouseId:"",origin:emptyAddress()}));setError("")};
+ const pickWarehouse=(id:string)=>{const warehouse=readyWarehouses.find(w=>w.id===id);setInput(v=>({...v,warehouseId:warehouse?.id??"",origin:warehouse?addressForWarehouse(warehouse):emptyAddress()}));setError("")};
+ const validateSelection=()=>{if(!clients.some(c=>c.id===input.clientId&&c.status!=="On hold")||!eligible.some(a=>a.id===input.accountId))throw Error("Select a valid client and booking-ready account.")};
+ const verifyWarehouse=async()=>{
+  if(!input.warehouseId)return;
+  const {data}=await pssApi<{data:Warehouse}>(`/v1/warehouses/${encodeURIComponent(input.warehouseId)}`,{cache:"no-store"});
+  // The exact Worker endpoint returns the scoped warehouse and may omit its
+  // client_id; the list selection already proved tenant ownership.
+  const original=readyWarehouses.find(w=>w.id===input.warehouseId);
+  if(!original||data?.id!==original.id||!matchingWarehouse({...data,client_id:data.client_id??original.client_id},input))throw Error("Pickup warehouse is no longer verified for this client/account or its address changed. Select it again.");
+ };
+ async function prepare(){
+  if(lock.current||review||result||uncertain)return;
+  const invalid=validateBooking(input);if(invalid){setError(invalid);return}
+  lock.current=true;setBusy(true);setError("");
+  try{
+   validateSelection();
+   await verifyWarehouse();
+   // A saved warehouse must pass exact identity/serviceability preflight.
+   // For a newly entered address, the live quote verifies serviceability;
+   // Worker registration and revalidation happen during actual booking.
+   if(input.warehouseId){
+    const pre=await pssApi<{data?:{ready?:boolean;serviceable?:boolean}}>("/v1/shipments/preflight",{method:"POST",body:JSON.stringify(preflightPayload(input))});
+    if(!pre.data?.ready||!pre.data.serviceable)throw Error("Pickup warehouse could not be verified before confirmation.");
+   }
+   const {data:q}=await pssApi<{data:Quote}>("/v1/pricing/quotes",{method:"POST",body:JSON.stringify(quotePayload(input))});
+   if(!matchingQuote(q,input))throw Error("A matching PSS quote was not returned.");
+   const payload=await bookingPayload(input,q);
+   setReview({q,payload,attempt:crypto.randomUUID()});
+  }catch(e){setError(errorText(e,"Unable to review booking."))}
+  finally{lock.current=false;setBusy(false)}
+ }
+ async function confirm(){
+  if(lock.current||!review||result||uncertain)return;
+  lock.current=true;setBusy(true);setError("");
+  let posted=false;
+  try{
+   validateSelection();await verifyWarehouse();
+   posted=true;
+   const response=await pssApi<{ok?:boolean;data:{id:string;status?:string;billing_settlement_mode?:string}}>("/v1/shipments",{method:"POST",headers:{"Idempotency-Key":review.attempt},body:JSON.stringify(review.payload)});
+   if(response.ok!==true||!response.data?.id)throw Error("Booking response did not confirm a shipment reference.");
+   setResult(response.data);
+  }catch(e){
+   const unknown=posted&&ambiguous(e);if(unknown)setUncertain(true);
+   setError(errorText(e,"Booking could not be confirmed.")+(unknown?" The outcome may be uncertain. Check the existing shipment register before another attempt.":""));
+  }finally{lock.current=false;setBusy(false)}
+ }
+ return <main className="space-y-5">
+ <header className="flex items-end justify-between gap-3 border-b pb-5"><div><p className="text-primary text-xs uppercase font-bold">Shipment operations</p><h1 className="font-semibold text-2xl">Book B2B shipment</h1><p className="text-sm text-muted-foreground">Internal bookings are on credit. Customer payment mode (Prepaid, COD, To Pay) is separate. The server, not this form, determines billing settlement.</p></div><StatusBadge tone="navy">Credit booking</StatusBadge></header>
+ {error&&<p role="alert" className="rounded-lg bg-destructive/10 p-3 text-sm text-destructive">{error}</p>}
+ {result?<section className={panel}><h2 className="font-semibold">Shipment reference recorded</h2><p className="text-sm mt-2">Reference: {result.id} · Status: {result.status??"Not returned"}.</p><p className="text-sm">{result.billing_settlement_mode==="credit"?"Credit invoice settlement, no wallet balance required.":"Billing settlement was not confirmed in this response; inspect the shipment and billing record."}</p><div className="flex gap-3 mt-4"><Link className="underline text-primary text-sm" href={`/operations/tracking?shipment=${encodeURIComponent(result.id)}`}>Open shipment tracking</Link><button onClick={reset} className="border rounded px-3 py-2 text-xs">Book another shipment</button></div></section>:<>
+ <form onSubmit={e=>{e.preventDefault();void prepare()}} className="space-y-4">
+ <fieldset disabled={busy||Boolean(review)||uncertain} className="space-y-4">
+ <section className={panel}><div className="grid gap-3 sm:grid-cols-2"><Field label="Client"><select required className={inputClass} value={input.clientId} onChange={e=>selectClient(e.target.value)}><option value="">Select client</option>{clients.filter(c=>c.status!=="On hold").map(c=><option key={c.id} value={c.id}>{c.name}</option>)}</select></Field><Field label="Booking-ready courier account"><select required className={inputClass} disabled={accountLoading||!eligible.length} value={input.accountId} onChange={e=>selectAccount(e.target.value)}><option value="">{accountLoading?"Loading account…":"Select Delhivery account"}</option>{eligible.map(a=><option key={a.id} value={a.id}>{a.account_name}</option>)}</select></Field><Field label="Pickup warehouse (optional saved location)"><select className={inputClass} disabled={!input.accountId} value={input.warehouseId} onChange={e=>pickWarehouse(e.target.value)}><option value="">Enter manual pickup address</option>{readyWarehouses.map(w=><option key={w.id} value={w.id}>{w.name??w.id} · {w.pincode}</option>)}</select></Field></div>{lookupError&&<p role="alert" className="text-destructive text-sm mt-3">{lookupError} <button type="button" className="underline" onClick={()=>{setLoadedClient("");setLookupRetry(v=>v+1)}}>Retry</button></p>}{input.clientId&&loadedClient===input.clientId&&!lookupError&&!eligible.length&&<p className="text-sm text-muted-foreground mt-2">No booking-ready Delhivery account configured.</p>}<p className="text-xs mt-3 text-muted-foreground">Only active verified warehouses for the selected account are listed. A manual address is retained for carrier registration during booking.</p></section>
+ <div className="grid gap-3 lg:grid-cols-2"><PartyFields label="Consignor / pickup address" value={input.origin} change={v=>set("origin",v)} disabled={!!input.warehouseId}/><PartyFields label="Consignee / delivery address" value={input.destination} change={v=>set("destination",v)}/></div>
+ <section className={panel}><h2 className="font-semibold mb-3">Shipment and documents</h2><div className="grid gap-3 sm:grid-cols-2"><Field label="Order ID (optional)"><input className={inputClass} maxLength={80} value={input.orderId} onChange={e=>set("orderId",e.target.value)}/></Field><Field label="Invoice reference"><input required className={inputClass} maxLength={80} value={input.invoiceReference} onChange={e=>set("invoiceReference",e.target.value)}/></Field><Field label="Description"><input required className={inputClass} maxLength={500} value={input.description} onChange={e=>set("description",e.target.value)}/></Field><Field label="Actual weight (kg)"><input required type="number" step="any" min="0.1" className={inputClass} value={input.weight} onChange={e=>set("weight",e.target.value)}/></Field><Field label="Pieces"><input required type="number" min="1" max="10000" className={inputClass} value={input.pieces} onChange={e=>set("pieces",e.target.value)}/></Field><Field label="Declared invoice value (₹)"><input required type="number" min="0.01" step="any" className={inputClass} value={input.value} onChange={e=>set("value",e.target.value)}/></Field><Field label="Invoice files (PDF/JPG/PNG)"><input required={!input.invoiceFiles.length} type="file" multiple accept=".pdf,.jpg,.jpeg,.png" onChange={e=>set("invoiceFiles",Array.from(e.target.files??[]))}/></Field>{Number(input.value)>=50000&&<><Field label="E-Way Bill number (12 digits)"><input required className={inputClass} maxLength={12} value={input.ewayNo} onChange={e=>set("ewayNo",e.target.value.replace(/\D/g,""))}/></Field><Field label="E-Way Bill document"><input required={!input.ewayFile} type="file" accept=".pdf,.jpg,.jpeg,.png" onChange={e=>set("ewayFile",e.target.files?.[0]??null)}/></Field></>}</div><p className="text-xs mt-2 text-muted-foreground">10 MB per file; invoices 20 MB total, combined documents max 22 MB. Invoice required for staff bookings. Fujiyama API-only delivery-challan mode is separate.</p></section>
+ <section className={panel}><h2 className="font-semibold">Box dimensions (cm)</h2>{input.boxes.map((box,index)=><div className="grid grid-cols-2 sm:grid-cols-5 items-end gap-2 mt-2" key={index}>{(["length","width","height","quantity"] as const).map(k=><Field label={"Group "+(index+1)+" "+k} key={k}><input required type="number" min={k==="quantity"?"1":"0.1"} step={k==="quantity"?"1":"any"} className={inputClass} value={box[k]} onChange={e=>set("boxes",input.boxes.map((g,i)=>i===index?{...g,[k]:e.target.value}:g))}/></Field>)}<button type="button" disabled={input.boxes.length===1} className="border rounded px-2 py-2 text-xs" onClick={()=>set("boxes",input.boxes.filter((_,i)=>i!==index))}>Remove group</button></div>)}<button type="button" disabled={input.boxes.length>=100} onClick={()=>set("boxes",[...input.boxes,emptyBox()])} className="border rounded px-3 py-2 text-xs mt-3">Add box group</button><p className="text-xs text-muted-foreground mt-2">Total grouped quantity must match pieces; courier-specific chargeable weight is calculated by the Worker.</p></section>
+ <section className={panel}><h2 className="font-semibold mb-3">Service options</h2><div className="grid gap-3 sm:grid-cols-2"><Field label="Customer payment mode"><select className={inputClass} value={input.payment} onChange={e=>set("payment",e.target.value as BookingInput["payment"])}><option value="prepaid">Prepaid</option><option value="cod">COD (invoice value)</option><option value="to_pay">To Pay</option></select></Field><Field label="Shipment risk"><select className={inputClass} value={input.risk} onChange={e=>set("risk",e.target.value as BookingInput["risk"])}><option value="owner">Owner risk</option><option value="carrier">Courier risk</option></select></Field><label><input type="checkbox" checked={input.appointment} onChange={e=>set("appointment",e.target.checked)}/> Appointment delivery</label><label><input type="checkbox" checked={input.csd} onChange={e=>set("csd",e.target.checked)}/> CSD / Army / Mall</label></div></section>
+ </fieldset>
+ {!review&&<button type="submit" disabled={busy||accountLoading||!eligible.some(a=>a.id===input.accountId)} className="inline-flex items-center gap-2 rounded bg-primary text-primary-foreground px-4 py-2 text-sm disabled:opacity-50"><RefreshCw size={16}/> {busy?"Reviewing shipment…":"Review live quote"}</button>}
+ </form>
+ {review&&<section className={panel}><h2 className="font-semibold">Review and confirm</h2><div className="grid gap-2 sm:grid-cols-2 text-sm mt-3"><p>Client: {clients.find(c=>c.id===input.clientId)?.name}</p><p>Account: {eligible.find(a=>a.id===input.accountId)?.account_name}</p><p>Invoice: {input.invoiceReference}</p><p>Value: ₹{Number(input.value).toFixed(2)}</p><p>Pickup: {input.origin.line}, {input.origin.pincode}</p><p>Destination: {input.destination.line}, {input.destination.pincode}</p><p>Chargeable weight: {review.q.chargeableWeightKg} kg</p><p className="font-semibold">Total on credit: ₹{review.q.total.toFixed(2)}</p></div><p className="text-xs text-muted-foreground mt-3">Live courier serviceability and rate quote verified; final carrier acceptance occurs when submitted.</p><div className="flex gap-3 mt-4">{uncertain?<Link className="text-primary underline" href="/operations/shipments">Check all shipments</Link>:<><button type="button" disabled={busy} onClick={()=>setReview(null)} className="border rounded px-3 py-2 text-xs">Back to edit</button><button type="button" disabled={busy} onClick={()=>void confirm()} className="inline-flex items-center gap-2 bg-primary text-primary-foreground rounded px-3 py-2 text-xs"><Check size={16}/>{busy?"Booking…":"Confirm credit booking"}</button></>}</div></section>}
+ </>}
+ </main>;
+}

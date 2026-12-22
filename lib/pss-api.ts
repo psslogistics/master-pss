@@ -21,6 +21,10 @@ let sessionInFlight: ReturnType<ReturnType<typeof createClient>["auth"]["getSess
 const isSessionCachedRead = (path: string) => path.startsWith("/v1/dashboard/summary") || path === "/v1/provider-capabilities" || path === "/v1/provider-account-policies" || path === "/v1/master-records?kind=crm";
 const sessionKey = (userId: string, path: string) => `pss-api:${userId}:${path}`;
 
+export class PssApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {super(message);this.name="PssApiError";}
+}
+
 export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!sessionInFlight) {
     sessionInFlight = createClient().auth.getSession().finally(() => { sessionInFlight = null; });
@@ -52,7 +56,8 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
   }
   const request = (async () => {
   const controller = new AbortController();
-  const timeout = window.setTimeout(() => controller.abort(), 12000);
+  const longMutation = mutating && ["/v1/shipments","/v1/pickups"].includes(path);
+  const timeout = window.setTimeout(() => controller.abort(), longMutation ? 90000 : 12000);
   try {
     const rawBody = init.body instanceof Blob || init.body instanceof FormData || init.body instanceof ArrayBuffer;
     let response = await fetch(`${base.replace(/\/$/, "")}${path}`, { ...init, signal: controller.signal, headers: { Authorization: `Bearer ${session.access_token}`, ...(init.body && !rawBody ? { "content-type": "application/json" } : {}), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}), ...init.headers } });
@@ -62,9 +67,9 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
       if (refreshedToken) response = await fetch(`${base.replace(/\/$/, "")}${path}`, { ...init, signal: controller.signal, headers: { Authorization: `Bearer ${refreshedToken}`, ...(init.body && !rawBody ? { "content-type": "application/json" } : {}), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}), ...init.headers } });
       else { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
     }
-    const body = await response.json().catch(() => ({})) as T & { error?: { message?: string } };
+    const body = await response.json().catch(() => ({})) as T & { error?: { message?: string; code?: string; user_safe_message?: string } };
     if (response.status === 401) { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
-    if (!response.ok) throw new Error(body.error?.message ?? "The PSS API request failed.");
+    if (!response.ok) throw new PssApiError(body.error?.user_safe_message ?? body.error?.message ?? "The PSS API request failed.",response.status,body.error?.code);
     if (cacheRead) {
       const expiresAt = Date.now() + GET_CACHE_TTL_MS;
       getCache.set(cacheKey, { expiresAt, value: body });

@@ -1,0 +1,89 @@
+import type { ShipmentReportRow } from "./shipment-report";
+
+export function utcMillis(value: unknown): number | null {
+  const raw = String(value ?? "").trim();
+  if (!raw) return null;
+  // D1 CURRENT_TIMESTAMP is UTC, not browser-local time.
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(raw) ? raw.replace(" ", "T") + "Z" : raw;
+  const millis = Date.parse(normalized);
+  return Number.isFinite(millis) ? millis : null;
+}
+export function indiaBookingDay(value: unknown): string {
+  const millis = utcMillis(value);
+  if (millis === null) return "";
+  return new Date(millis + 330 * 60_000).toISOString().slice(0, 10);
+}
+export type Score = { total: number; delivered: number; active: number; cancelled: number; returned: number; other: number; exceptions: number; pastEta: number; deliveredWithEta: number; onTimeDelivered: number; deliveryRate: number | null; onTimeRate: number | null };
+const activeStatuses = new Set(["created", "booked", "provider_pending", "manifested", "picked_up", "in_transit", "out_for_delivery", "delayed", "exception", "pending", "processing"]);
+export function normalizedStatus(value: unknown): string {
+  return String(value ?? "").trim().toLowerCase().replace(/[\s-]+/g, "_") || "unknown";
+}
+export function scoreShipments(rows: ShipmentReportRow[]): Score {
+  const score: Score = { total: rows.length, delivered: 0, active: 0, cancelled: 0, returned: 0, other: 0, exceptions: 0, pastEta: 0, deliveredWithEta: 0, onTimeDelivered: 0, deliveryRate: null, onTimeRate: null };
+  for (const row of rows) {
+    const status = normalizedStatus(row.status);
+    if (status === "delivered") {
+      score.delivered++;
+      const delivered = indiaBookingDay(row.delivered_at), eta = indiaBookingDay(row.edd);
+      if (delivered && eta) {
+        score.deliveredWithEta++;
+        if (delivered <= eta) score.onTimeDelivered++;
+      }
+    } else if (["cancelled", "canceled"].includes(status)) score.cancelled++;
+    else if (["returned", "rto"].includes(status)) score.returned++;
+    else if (activeStatuses.has(status)) score.active++;
+    else score.other++;
+    if (status === "exception") score.exceptions++;
+    if (Number(row.delay_days) > 0) score.pastEta++;
+  }
+  const denominator = score.total - score.cancelled;
+  score.deliveryRate = denominator > 0 ? score.delivered / denominator * 100 : null;
+  score.onTimeRate = score.deliveredWithEta > 0 ? score.onTimeDelivered / score.deliveredWithEta * 100 : null;
+  return score;
+}
+export function segmentShipments(rows: ShipmentReportRow[], group: (row: ShipmentReportRow) => string) {
+  const groups = new Map<string, ShipmentReportRow[]>();
+  for (const row of rows) {
+    const key = group(row).trim() || "Unknown";
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  }
+  return [...groups].map(([key, items]) => ({ key, ...scoreShipments(items) })).sort((a, b) => b.total - a.total || a.key.localeCompare(b.key));
+}
+export function filterInsights(rows: ShipmentReportRow[], filters: { from: string; through: string; client: string; courier: string }) {
+  return rows.filter(row => {
+    const day = indiaBookingDay(row.created_at);
+    return (!filters.from || (day !== "" && day >= filters.from)) && (!filters.through || (day !== "" && day <= filters.through)) && (!filters.client || row.client_id === filters.client) && (!filters.courier || normalizedStatus(row.provider) === filters.courier);
+  });
+}
+export type WorkTicket = { id: string; assigned_to_user_id?: string | null; status?: string | null; sla_due_at?: string | null; escalation_state?: string | null };
+export type WorkTask = { id: string; assigned_to_user_id?: string | null; status?: string | null; due_at?: string | null };
+export function scoreCurrentWork(tickets: WorkTicket[], tasks: WorkTask[], now: number) {
+  const counts = new Map<string, { openTickets: number; attentionTickets: number; closedTickets: number; openTasks: number; overdueTasks: number; completedTasks: number }>();
+  function row(owner: unknown) {
+    const key = String(owner ?? "").trim() || "";
+    const count = counts.get(key) ?? { openTickets: 0, attentionTickets: 0, closedTickets: 0, openTasks: 0, overdueTasks: 0, completedTasks: 0 };
+    counts.set(key, count);
+    return count;
+  }
+  for (const ticket of tickets) {
+    const count = row(ticket.assigned_to_user_id);
+    const status = normalizedStatus(ticket.status), escalation = normalizedStatus(ticket.escalation_state), deadline = utcMillis(ticket.sla_due_at);
+    if (status === "closed" || status === "resolved") count.closedTickets++;
+    else {
+      count.openTickets++;
+      if (!String(ticket.assigned_to_user_id ?? "").trim() || status === "escalated" || ["escalated", "overdue"].includes(escalation) || (deadline !== null && deadline <= now + 24 * 3600_000)) count.attentionTickets++;
+    }
+  }
+  for (const task of tasks) {
+    const count = row(task.assigned_to_user_id);
+    if (normalizedStatus(task.status) === "completed") count.completedTasks++;
+    else {
+      count.openTasks++;
+      const deadline = utcMillis(task.due_at);
+      if (deadline !== null && deadline < now) count.overdueTasks++;
+    }
+  }
+  return counts;
+}

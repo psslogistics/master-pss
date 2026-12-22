@@ -30,6 +30,7 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
   const base = process.env.NEXT_PUBLIC_PSS_API_URL;
   if (!base) throw new Error("PSS API is not configured.");
   const mutating = ["POST", "PUT", "PATCH", "DELETE"].includes((init.method ?? "GET").toUpperCase());
+  const idempotencyKey = mutating ? crypto.randomUUID() : null;
   const cacheRead = !mutating && init.cache !== "no-store";
   const cacheKey = `${session.user.id}:${path}`;
   let staleValue: T | undefined;
@@ -54,11 +55,11 @@ export async function pssApi<T>(path: string, init: RequestInit = {}): Promise<T
   const timeout = window.setTimeout(() => controller.abort(), 12000);
   try {
     const rawBody = init.body instanceof Blob || init.body instanceof FormData || init.body instanceof ArrayBuffer;
-    let response = await fetch(`${base.replace(/\/$/, "")}${path}`, { ...init, signal: controller.signal, headers: { Authorization: `Bearer ${session.access_token}`, ...(init.body && !rawBody ? { "content-type": "application/json" } : {}), ...(mutating ? { "Idempotency-Key": crypto.randomUUID() } : {}), ...init.headers } });
+    let response = await fetch(`${base.replace(/\/$/, "")}${path}`, { ...init, signal: controller.signal, headers: { Authorization: `Bearer ${session.access_token}`, ...(init.body && !rawBody ? { "content-type": "application/json" } : {}), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}), ...init.headers } });
     if (response.status === 401) {
       const refreshed = await createClient().auth.refreshSession();
       const refreshedToken = refreshed.data.session?.access_token;
-      if (refreshedToken) response = await fetch(`${base.replace(/\/$/, "")}${path}`, { ...init, signal: controller.signal, headers: { Authorization: `Bearer ${refreshedToken}`, ...(init.body && !rawBody ? { "content-type": "application/json" } : {}), ...(mutating ? { "Idempotency-Key": crypto.randomUUID() } : {}), ...init.headers } });
+      if (refreshedToken) response = await fetch(`${base.replace(/\/$/, "")}${path}`, { ...init, signal: controller.signal, headers: { Authorization: `Bearer ${refreshedToken}`, ...(init.body && !rawBody ? { "content-type": "application/json" } : {}), ...(idempotencyKey ? { "Idempotency-Key": idempotencyKey } : {}), ...init.headers } });
       else { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
     }
     const body = await response.json().catch(() => ({})) as T & { error?: { message?: string } };

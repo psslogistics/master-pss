@@ -1,0 +1,10 @@
+# Master completion candidate, 2026-12-22
+
+- Analytics: live Worker report, validated report count, IST booking filters, source-backed status/cohort and client/provider breakdowns.
+- Performance Center: client/provider scorecards with defined denominators and ETA coverage. Current employee ticket/task assignments; no unsupported historical attribution. Ticket pages capped at 20 pages; task endpoint caps 100, explicitly disclosed.
+- Configuration: real deployed code-defined workflow registry; notification preference rules and most recent notification evidence; channel readiness; scheduled Worker job state and recorded counters through /v1/ops/scheduled-jobs. No external message or manual scheduler execution enabled.
+- Disabled configuration proposals: create/edit/archive and authenticated read-back using ops.draft.* master record namespace, not runtime activation. Requires Worker namespace validation and telemetry rollout alongside this release. No credentials stored intentionally, no changes to workspace URLs, account keys, payments, or pricing.
+- Platform Settings: verified profile saving and links to existing authoritative modules rather than duplicate inert global values.
+- Additional fixes: shipment report filter/display uses IST with UTC parsing, failed refresh clears stale export, unchanged idempotency header on authentication refresh.
+
+Remaining: Provider approved email/WhatsApp/SMS senders, credentials and templates; approved custom workflow/notification execution definition and owner; deployment-controlled scheduler cadence (no manual run or retry buttons by design), true historical employee productivity attribution and all-task pagination if needed. A draft is not a runtime rule. Do not mark external integrations active.

@@ -1,3 +1,4 @@
+import { indiaBookingDay } from "./operations-insights.ts";
 export type ShipmentReportRow = {
   id: string;
   client_id: string;
@@ -41,7 +42,7 @@ export function filterShipmentReportRows(rows: ShipmentReportRow[], filters: Shi
   return rows.filter((row) => {
     if (filters.clientId && row.client_id !== filters.clientId) return false;
     if (filters.status && String(row.status ?? "Unknown") !== filters.status) return false;
-    const booked = String(row.created_at ?? "").slice(0, 10);
+    const booked = indiaBookingDay(row.created_at);
     if (filters.dateFrom && (!booked || booked < filters.dateFrom)) return false;
     if (filters.dateTo && (!booked || booked > filters.dateTo)) return false;
     return !needle || shipmentReportColumns.some(([, value]) => String(value(row) ?? "").toLowerCase().includes(needle));

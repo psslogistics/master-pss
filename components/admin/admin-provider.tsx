@@ -1,12 +1,13 @@
 "use client";
 
-import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 import { readAllPages } from "@/lib/read-all-pages";
 import type { AdminState, AuditEvent, EmployeeDraft, Permission, PermissionKey } from "@/lib/admin-domain";
 import type { CrmContact, CrmFollowUp, CrmInteraction, CrmNote, CrmProspect, CrmProspectStage, CrmRelationshipHealth, MasterWorkspaceState } from "@/lib/master-domain";
 import { createEmptyAdminState } from "@/lib/admin-domain";
 import { pssApi } from "@/lib/pss-api";
+import { confirmAdminAction, readAdminAction } from "@/lib/admin-action-ack";
 
 function emitAdminToast(message: string, tone: "success" | "error" | "info" | "warning" = "success") {
   window.dispatchEvent(new CustomEvent("pss-admin-toast", { detail: { message, tone } }));
@@ -32,6 +33,7 @@ interface AdminContextValue extends AdminState {
   permissionCatalog: Permission[];
   createEmployee(draft: EmployeeDraft): Promise<{ ok: true; id: string } | { ok: false; error: string }>;
   updateEmployee(id: string, draft: EmployeeDraft): Promise<{ ok: boolean; error?: string }>;
+  accessWritePending: boolean;
   toggleEmployeeStatus(id: string): Promise<void>;
   setPermissionOverride(employeeId: string, key: PermissionKey, mode: "inherit" | "grant" | "revoke"): Promise<void>;
   toggleRolePermission(roleId: string, key: PermissionKey): void;
@@ -72,8 +74,8 @@ type DashboardSummaryData = {
 };
 
 type IdentityBootstrapPayload = {
-  employees?: Array<{ user_id: string; employee_code: string; department?: string | null; workspace_slug?: string | null; employment_status: string; joined_at?: string | null; last_active_at?: string | null; identity_environment?: "production" | "test" | "unclassified" | null; profile?: { email?: string; display_name?: string; phone?: string | null }; assignment?: { role?: { id?: string; role_code?: string } } | Array<{ role?: { id?: string; role_code?: string } }> }>;
-  roles?: Array<{ id: string; role_code: string; name: string; description?: string | null; scope: string }>;
+  employees?: Array<{ user_id: string; employee_code: string; department?: string | null; workspace_slug?: string | null; employment_status: string; joined_at?: string | null; last_active_at?: string | null; identity_environment?: "production" | "test" | "unclassified" | null; profile?: { email?: string; display_name?: string; phone?: string | null; status?: string; must_change_password?: boolean }; assignment?: { role?: { id?: string; role_code?: string } } | Array<{ role?: { id?: string; role_code?: string } }> }>;
+  roles?: Array<{ id: string; role_code: string; name: string; description?: string | null; scope: string; is_system?: boolean }>;
   rolePermissions?: Array<{ role_id: string; permission_key: PermissionKey }>;
   permissions?: Array<{ permission_key: PermissionKey; label: string; description: string; permission_group: string; panel: string; resource: string; action: string; route: string; assignable_to_employee: boolean; audience?: string; sensitivity?: string; scope_kind?: string }>;
   clients?: Array<{ id: string; client_code?: string | null; legal_name: string; status: string }>;
@@ -88,6 +90,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
   const [permissionCatalog, setPermissionCatalog] = useState<AdminContextValue["permissionCatalog"]>([]);
   const [hydrated] = useState(true);
   const [rolesLoading, setRolesLoading] = useState(true);
+  const accessWriteLock = useRef(false);
+  const [accessWritePending,setAccessWritePending] = useState(false);
   const [rolesLoadError, setRolesLoadError] = useState("");
   const [employeesLoading, setEmployeesLoading] = useState(true);
   const [workspaceLoading, setWorkspaceLoading] = useState(true);
@@ -129,28 +133,16 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     setEmployeesLoading(true);
     setEmployeeLoadError("");
     try {
-      const { data: { session } } = await createClient().auth.getSession();
-      const cacheKey = `pss-master-identity:${session?.user.id ?? "current"}`;
-      let result: IdentityBootstrapPayload | null = null;
-      try {
-        const cached = JSON.parse(sessionStorage.getItem(cacheKey) ?? "null") as { expiresAt?: number; value?: IdentityBootstrapPayload } | null;
-        if (cached?.expiresAt && cached.expiresAt > Date.now() && cached.value) result = cached.value;
-      } catch { /* optional session acceleration */ }
-      if (!result) {
-        const response = await fetch("/api/admin/bootstrap", { cache: "no-store" });
-        if (!response.ok) {
-          const result = await response.json().catch(() => ({})) as { error?: string };
-          throw new Error(result.error ?? `Account directory could not be loaded (HTTP ${response.status}).`);
-        }
-        result = await response.json() as IdentityBootstrapPayload;
-        try { sessionStorage.setItem(cacheKey, JSON.stringify({ expiresAt: Date.now() + 15_000, value: result })); } catch { /* optional session acceleration */ }
-      }
+      const response = await fetch("/api/admin/bootstrap", { cache: "no-store", redirect:"manual" });
+      const result = await readAdminAction(response) as IdentityBootstrapPayload;
+      if(![result.employees,result.roles,result.rolePermissions,result.permissions,result.clients,result.clientAssignments,result.permissionOverrides].every(Array.isArray))
+        throw new Error("The directory response is incomplete. Refresh before changing access.");
       const permissionMap = new Map<string, PermissionKey[]>();
       for (const permission of result.rolePermissions ?? []) permissionMap.set(permission.role_id, [...(permissionMap.get(permission.role_id) ?? []), permission.permission_key]);
-      const roles = (result.roles ?? []).map((role) => ({ id: role.id, roleCode: role.role_code, name: role.name, description: role.description ?? "", department: role.scope === "system" ? "System" : "Operations", permissionKeys: permissionMap.get(role.id) ?? [], color: role.scope === "system" ? "violet" : "blue" }));
+      const roles = (result.roles ?? []).map((role) => ({ id: role.id, roleCode: role.role_code, name: role.name, description: role.description ?? "", department: role.scope === "system" ? "System" : "Operations", permissionKeys: permissionMap.get(role.id) ?? [], color: role.scope === "system" ? "violet" : "blue", isSystem: role.is_system===true }));
       const assigneeByClient = new Map((result.clientAssignments ?? []).map((assignment) => [assignment.client_id, assignment.employee_user_id]));
       const clients = (result.clients ?? []).map((client) => ({ id: client.id, code: client.client_code ?? "", name: client.legal_name, city: "", status: client.status === "active" ? "Active" as const : "On hold" as const, onboardedByEmployeeId: "", assignedToEmployeeId: assigneeByClient.get(client.id) ?? "", shipmentVolume: null, openTickets: null, lastActivity: "Unavailable" }));
-      const employees = (result.employees ?? []).map((item) => { const assignment = Array.isArray(item.assignment) ? item.assignment[0] : item.assignment; const roleCode = assignment?.role?.role_code ?? "operations_executive"; return { id: item.user_id, employeeCode: item.employee_code, name: item.profile?.display_name ?? item.profile?.email ?? "Employee", email: item.profile?.email ?? "", phone: item.profile?.phone ?? "", department: item.department ?? "Operations", roleId: assignment?.role?.id ?? "", workspaceSlug: item.workspace_slug ?? "", status: item.employment_status === "disabled" ? "Disabled" as const : item.employment_status === "invited" ? "Invited" as const : "Active" as const, lastActive: item.last_active_at ? new Date(item.last_active_at).toLocaleString() : "Unavailable", joinedAt: item.joined_at ?? "", permissionOverrides: (result.permissionOverrides ?? []).filter((override) => override.employee_user_id === item.user_id).map((override) => ({ permissionKey: override.permission_key as PermissionKey, mode: override.mode })), isSuperAdmin: roleCode === "super_admin", identityEnvironment: item.identity_environment ?? "unclassified" as const }; });
+      const employees = (result.employees ?? []).map((item) => { const assignment = Array.isArray(item.assignment) ? item.assignment[0] : item.assignment; const roleCode = assignment?.role?.role_code ?? "operations_executive"; return { id: item.user_id, employeeCode: item.employee_code, name: item.profile?.display_name ?? item.profile?.email ?? "Employee", email: item.profile?.email ?? "", phone: item.profile?.phone ?? "", department: item.department ?? "Operations", roleId: assignment?.role?.id ?? "", workspaceSlug: item.workspace_slug ?? "", status: item.employment_status === "disabled" ? "Disabled" as const : item.employment_status === "invited" ? "Invited" as const : "Active" as const, lastActive: item.last_active_at ? new Date(item.last_active_at).toLocaleString() : "Unavailable", joinedAt: item.joined_at ?? "", permissionOverrides: (result.permissionOverrides ?? []).filter((override) => override.employee_user_id === item.user_id).map((override) => ({ permissionKey: override.permission_key as PermissionKey, mode: override.mode })), isSuperAdmin: roleCode === "super_admin", accessBlockReason: !item.profile || item.profile.status!=="active"?"Sign-in profile not active":item.profile.must_change_password===true?"Password change required":!assignment?.role?.id?"No active role assignment":undefined, identityEnvironment: item.identity_environment ?? "unclassified" as const }; });
       setPermissionCatalog((result.permissions ?? []).map((permission) => ({ key: permission.permission_key, label: permission.label, description: permission.description, group: permission.permission_group, panel: permission.panel, resource: permission.resource, action: permission.action, route: permission.route, assignableToEmployee: permission.assignable_to_employee, audience: permission.audience, sensitivity: permission.sensitivity, scopeKind: permission.scope_kind })));
       setState((current) => ({ ...current, roles, employees, clients }));
     } catch (error) {
@@ -166,17 +158,14 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     setRolesLoading(true);
     setRolesLoadError("");
     try {
-      const response = await fetch("/api/admin/roles", { cache: "no-store" });
-      if (!response.ok) {
-        const result = await response.json().catch(() => ({})) as { error?: string };
-        setRolesLoadError(result.error ?? `Roles and permissions could not be loaded (HTTP ${response.status}).`);
-        return false;
-      }
-      const result = await response.json() as { roles?: Array<{ id: string; role_code: string; name: string; description?: string | null; scope: string }>; rolePermissions?: Array<{ role_id: string; permission_key: PermissionKey }>; permissions?: Array<{ permission_key: PermissionKey; label: string; description: string; permission_group: string; panel: string; resource: string; action: string; route: string; assignable_to_employee: boolean; audience?: string; sensitivity?: string; scope_kind?: string }> };
+      const response = await fetch("/api/admin/roles", { cache: "no-store", redirect:"manual" });
+      const result = await readAdminAction(response) as IdentityBootstrapPayload;
+      if(![result.roles,result.rolePermissions,result.permissions].every(Array.isArray))
+        throw new Error("The role service returned an incomplete permission catalog. Refresh before editing.");
       setPermissionCatalog((result.permissions ?? []).map((permission) => ({ key: permission.permission_key, label: permission.label, description: permission.description, group: permission.permission_group, panel: permission.panel, resource: permission.resource, action: permission.action, route: permission.route, assignableToEmployee: permission.assignable_to_employee, audience: permission.audience, sensitivity: permission.sensitivity, scopeKind: permission.scope_kind })));
       const permissionMap = new Map<string, PermissionKey[]>();
       for (const permission of result.rolePermissions ?? []) permissionMap.set(permission.role_id, [...(permissionMap.get(permission.role_id) ?? []), permission.permission_key]);
-      const roles = (result.roles ?? []).map((role) => ({ id: role.id, roleCode: role.role_code, name: role.name, description: role.description ?? "", department: role.scope === "system" ? "System" : "Operations", permissionKeys: permissionMap.get(role.id) ?? [], color: role.scope === "system" ? "violet" : "blue" }));
+      const roles = (result.roles ?? []).map((role) => ({ id: role.id, roleCode: role.role_code, name: role.name, description: role.description ?? "", department: role.scope === "system" ? "System" : "Operations", permissionKeys: permissionMap.get(role.id) ?? [], color: role.scope === "system" ? "violet" : "blue", isSystem: role.is_system===true }));
       setState((current) => ({ ...current, roles }));
       setRolesLoadError("");
       return true;
@@ -200,15 +189,15 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
         try { const result = await response.json() as { error?: string }; if (result.error) message = result.error; } catch { /* preserve status message */ }
         setEmployeeLoadError(message); return false;
       }
-      const result = await response.json() as { employees?: Array<{ user_id: string; employee_code: string; department?: string | null; workspace_slug?: string | null; employment_status: string; joined_at?: string | null; last_active_at?: string | null; identity_environment?: "production" | "test" | "unclassified" | null; profile?: { email?: string; display_name?: string; phone?: string | null; status?: string }; assignment?: { is_active?: boolean; role?: { id?: string; role_code?: string; name?: string } } | Array<{ is_active?: boolean; role?: { id?: string; role_code?: string; name?: string } }> }> };
+      const result = await response.json() as { employees?: Array<{ user_id: string; employee_code: string; department?: string | null; workspace_slug?: string | null; employment_status: string; joined_at?: string | null; last_active_at?: string | null; identity_environment?: "production" | "test" | "unclassified" | null; profile?: { email?: string; display_name?: string; phone?: string | null; status?: string; must_change_password?: boolean }; assignment?: { is_active?: boolean; role?: { id?: string; role_code?: string; name?: string } } | Array<{ is_active?: boolean; role?: { id?: string; role_code?: string; name?: string } }> }> };
       if (!Array.isArray(result.employees)) {
         setEmployeeLoadError("The employee service returned an incomplete directory. Retry before assigning clients.");
         return false;
       }
       const [clientResult, assignmentResult, overrideResult] = await Promise.all([
         readAllPages((from, to) => supabase.from("client_accounts").select("id,client_code,legal_name,status").order("legal_name").order("id").range(from, to)),
-        readAllPages((from, to) => supabase.from("employee_client_assignments").select("client_id,employee_user_id,is_active").eq("is_active", true).range(from, to)),
-        readAllPages((from, to) => supabase.from("employee_permission_overrides").select("employee_user_id,permission_key,mode").range(from, to)),
+        readAllPages((from, to) => supabase.from("employee_client_assignments").select("client_id,employee_user_id,is_active").eq("is_active", true).order("client_id").order("employee_user_id").range(from, to)),
+        readAllPages((from, to) => supabase.from("employee_permission_overrides").select("employee_user_id,permission_key,mode").order("employee_user_id").order("permission_key").range(from, to)),
       ]);
       // Supabase can return { data: null, error } without throwing. Never turn
       // a failed directory/ownership read into an apparently successful empty list.
@@ -221,7 +210,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       const clientAssignments = assignmentResult.data;
       const overrideRows = overrideResult.data;
       const assigneeByClient = new Map((clientAssignments ?? []).map((assignment) => [assignment.client_id, assignment.employee_user_id]));
-      const employees = result.employees.map((item) => { const assignment = Array.isArray(item.assignment) ? item.assignment[0] : item.assignment; const roleCode = assignment?.role?.role_code ?? "operations_executive"; return { id: item.user_id, employeeCode: item.employee_code, name: item.profile?.display_name ?? item.profile?.email ?? "Employee", email: item.profile?.email ?? "", phone: item.profile?.phone ?? "", department: item.department ?? "Operations", roleId: assignment?.role?.id ?? "", workspaceSlug: item.workspace_slug ?? "", status: item.employment_status === "disabled" ? "Disabled" as const : item.employment_status === "invited" ? "Invited" as const : "Active" as const, lastActive: item.last_active_at ? new Date(item.last_active_at).toLocaleString() : "Unavailable", joinedAt: item.joined_at ?? "", permissionOverrides: (overrideRows ?? []).filter((override) => override.employee_user_id === item.user_id).map((override) => ({ permissionKey: override.permission_key as PermissionKey, mode: override.mode as "grant" | "revoke" })), isSuperAdmin: roleCode === "super_admin", identityEnvironment: item.identity_environment ?? "unclassified" as const }; });
+      const employees = result.employees.map((item) => { const assignment = Array.isArray(item.assignment) ? item.assignment[0] : item.assignment; const roleCode = assignment?.role?.role_code ?? "operations_executive"; return { id: item.user_id, employeeCode: item.employee_code, name: item.profile?.display_name ?? item.profile?.email ?? "Employee", email: item.profile?.email ?? "", phone: item.profile?.phone ?? "", department: item.department ?? "Operations", roleId: assignment?.role?.id ?? "", workspaceSlug: item.workspace_slug ?? "", status: item.employment_status === "disabled" ? "Disabled" as const : item.employment_status === "invited" ? "Invited" as const : "Active" as const, lastActive: item.last_active_at ? new Date(item.last_active_at).toLocaleString() : "Unavailable", joinedAt: item.joined_at ?? "", permissionOverrides: (overrideRows ?? []).filter((override) => override.employee_user_id === item.user_id).map((override) => ({ permissionKey: override.permission_key as PermissionKey, mode: override.mode as "grant" | "revoke" })), isSuperAdmin: roleCode === "super_admin", accessBlockReason: !item.profile || item.profile.status!=="active"?"Sign-in profile not active":item.profile.must_change_password===true?"Password change required":!assignment?.role?.id?"No active role assignment":undefined, identityEnvironment: item.identity_environment ?? "unclassified" as const }; });
       const clients = (clientRows ?? []).map((client) => ({ id: client.id, code: client.client_code ?? "", name: client.legal_name, city: "", status: client.status === "active" ? "Active" as const : "On hold" as const, onboardedByEmployeeId: "", assignedToEmployeeId: assigneeByClient.get(client.id) ?? "", shipmentVolume: null, openTickets: null, lastActivity: "Unavailable" }));
       setState((current) => ({ ...current, employees, clients }));
       return true;
@@ -417,9 +406,8 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     if (duplicate) return { ok: false, error: "Email and workspace slug must be unique." };
     try {
       const response = await fetch("/api/admin/invite", { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify({ userId: id, email: draft.email, name: draft.name, phone: draft.phone, employeeCode: draft.employeeId, department: draft.department, workspaceSlug: draft.workspaceSlug, roleId: draft.roleId }) });
-      const result = await response.json() as { error?: string };
-      if (!response.ok) return { ok: false, error: result.error ?? "Unable to update employee." };
-    } catch { return { ok: false, error: "Unable to reach the employee service." }; }
+      await confirmAdminAction(response,{userId:id});
+    } catch (error) { return { ok:false,error:error instanceof Error?error.message:"Unable to confirm the employee update." }; }
     commit((current) => {
       const existing = current.employees.find((employee) => employee.id === id);
       if (!existing) return current;
@@ -431,42 +419,40 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     return { ok: true };
   }, [commit, refreshAuditEvents, state.employees]);
 
-  const toggleEmployeeStatus = useCallback(async (id: string) => {
-    const existing = state.employees.find((employee) => employee.id === id);
-    if (!existing || existing.isSuperAdmin) return;
-    const nextStatus = existing.status === "Disabled" ? "Active" : "Disabled";
-    const response = await fetch("/api/admin/employee-status", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ userId: id, disabled: nextStatus === "Disabled" }) });
-    if (!response.ok) { emitAdminToast("Unable to update employee access.", "error"); return; }
-    commit((current) => ({ ...current, employees: current.employees.map((employee) => employee.id === id ? { ...employee, status: nextStatus } : employee) }));
-    void refreshAuditEvents();
-    emitAdminToast(`${existing.name}'s access is now ${nextStatus.toLowerCase()}.`, nextStatus === "Disabled" ? "warning" : "success");
-  }, [commit, refreshAuditEvents, state.employees]);
-
-  const setPermissionOverride = useCallback(async (employeeId: string, key: PermissionKey, mode: "inherit" | "grant" | "revoke") => {
-    const response = await fetch("/api/admin/employee-permission-override", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ employeeId, permissionKey: key, mode }) });
-    if (!response.ok) { emitAdminToast("Permission override could not be saved.", "error"); return; }
-    commit((current) => {
-    const employee = current.employees.find((item) => item.id === employeeId);
-    if (!employee || employee.isSuperAdmin) return current;
-    const overrides = employee.permissionOverrides.filter((override) => override.permissionKey !== key);
-    if (mode !== "inherit") overrides.push({ permissionKey: key, mode });
-    return { ...current, employees: current.employees.map((item) => item.id === employeeId ? { ...item, permissionOverrides: overrides } : item) };
-    });
-    void refreshAuditEvents();
-    emitAdminToast(`${key} is now set to ${mode}.`, mode === "revoke" ? "warning" : "success");
-  }, [commit, refreshAuditEvents]);
-
-  const toggleRolePermission = useCallback((roleId: string, key: PermissionKey) => {
-    const role = state.roles.find((item) => item.id === roleId);
-    if (!role || role.id === "role-super") return;
-    const has = role.permissionKeys.includes(key);
-    void fetch("/api/admin/roles", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ roleId, permissionKey: key, enabled: !has }) }).then(async (response) => {
-      if (!response.ok) { emitAdminToast("Role permission could not be saved.", "error"); return; }
-      commit((current) => ({ ...current, roles: current.roles.map((item) => item.id === roleId ? { ...item, permissionKeys: has ? item.permissionKeys.filter((item) => item !== key) : [...item.permissionKeys, key] } : item) }));
+  const performAccessWrite = useCallback(async (request: () => Promise<Response>, expected: Record<string,unknown>, refresh:()=>Promise<boolean>, fail: (message:string)=>void, success:string, tone:"success"|"warning"="success") => {
+    if(accessWriteLock.current)return;
+    accessWriteLock.current=true;setAccessWritePending(true);
+    try{
+      await confirmAdminAction(await request(),expected);
+      const refreshed=await refresh();
       void refreshAuditEvents();
-      emitAdminToast(`Role permission ${key} was saved.`, "success");
-    }).catch(() => emitAdminToast("Role permission could not be saved.", "error"));
-  }, [commit, refreshAuditEvents, state.roles]);
+      emitAdminToast(refreshed?success:"Change confirmed by the server, but the directory could not be refreshed. Reload before further edits.",refreshed?tone:"warning");
+    }catch(error){
+      const message=error instanceof Error?error.message:"The access change was not confirmed.";
+      fail(message+" Refresh before another access change.");
+      emitAdminToast(message,"error");
+    }finally{accessWriteLock.current=false;setAccessWritePending(false)}
+  },[refreshAuditEvents]);
+
+  const toggleEmployeeStatus = useCallback(async (id: string) => {
+    const existing=state.employees.find(employee=>employee.id===id);
+    if(!existing||existing.isSuperAdmin||employeesLoading||employeeLoadError)return;
+    const disabled=existing.status!=="Disabled", status=disabled?"disabled":"active";
+    await performAccessWrite(()=>fetch("/api/admin/employee-status",{method:"POST",redirect:"manual",headers:{"content-type":"application/json"},body:JSON.stringify({userId:id,disabled})}),{userId:id,status},refreshEmployees,setEmployeeLoadError,`${existing.name}'s access is now ${status}.`,disabled?"warning":"success");
+  },[employeesLoading,employeeLoadError,performAccessWrite,refreshEmployees,state.employees]);
+
+  const setPermissionOverride = useCallback(async (employeeId:string,key:PermissionKey,mode:"inherit"|"grant"|"revoke")=>{
+    const employee=state.employees.find(item=>item.id===employeeId);
+    if(!employee||employee.isSuperAdmin||employeesLoading||employeeLoadError||rolesLoading||rolesLoadError)return;
+    await performAccessWrite(()=>fetch("/api/admin/employee-permission-override",{method:"POST",redirect:"manual",headers:{"content-type":"application/json"},body:JSON.stringify({employeeId,permissionKey:key,mode})}),{employeeId,permissionKey:key,mode},refreshEmployees,setEmployeeLoadError,`${key} is now set to ${mode}.`,mode==="revoke"?"warning":"success");
+  },[state.employees,employeesLoading,employeeLoadError,rolesLoading,rolesLoadError,performAccessWrite,refreshEmployees]);
+
+  const toggleRolePermission = useCallback((roleId:string,key:PermissionKey)=>{
+    const role=state.roles.find(item=>item.id===roleId);
+    if(!role||role.id==="role-super"||role.roleCode==="super_admin"||role.department==="System"||role.isSystem===true||rolesLoading||rolesLoadError)return;
+    const enabled=!role.permissionKeys.includes(key);
+    void performAccessWrite(()=>fetch("/api/admin/roles",{method:"PATCH",redirect:"manual",headers:{"content-type":"application/json"},body:JSON.stringify({roleId,permissionKey:key,enabled})}),{roleId,permissionKey:key,enabled},refreshRoles,setRolesLoadError,`Role permission ${key} was saved.`,enabled?"success":"warning");
+  },[state.roles,rolesLoading,rolesLoadError,performAccessWrite,refreshRoles]);
 
   const assignClient = useCallback(async (clientId: string, employeeId: string): Promise<{ ok: boolean; error?: string; warning?: string }> => {
     const client = state.clients.find((item) => item.id === clientId);
@@ -539,7 +525,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
   const snoozeCrmFollowUp = useCallback<AdminContextValue["snoozeCrmFollowUp"]>(async (id, dueDate) => { const followUp = state.workspace.crmFollowUps.find((item) => item.id === id); if (!followUp) return false; const next = { ...followUp, status: "Snoozed" as const, dueDate }; if (!await persistCrm("crm.followup", id, followUp.title, next, next.clientId)) return false; commitCrm("Snoozed CRM follow-up", (workspace) => ({ ...workspace, crmFollowUps: workspace.crmFollowUps.map((item) => item.id === id ? next : item) }), id, followUp.title, "Info"); return true; }, [commitCrm, persistCrm, state.workspace.crmFollowUps]);
   const updateClientRelationshipHealth = useCallback<AdminContextValue["updateClientRelationshipHealth"]>(async (clientId, health) => { const note = { id: `crm-note-${Date.now()}`, clientId, content: `Relationship health changed to ${health}.`, authorEmployeeId: "authenticated-user", timestamp: new Date().toISOString() }; if (!await persistCrm("crm.health", clientId, "Relationship health", { clientId, health })) return false; if (!await persistCrm("crm.note", note.id, "CRM note", note, clientId)) return false; commitCrm("Updated client relationship health", (workspace) => ({ ...workspace, crmClientHealth: { ...workspace.crmClientHealth, [clientId]: health }, crmNotes: [note, ...workspace.crmNotes] }), clientId, health, health === "At risk" ? "Security" : "Info"); return true; }, [commitCrm, persistCrm]);
 
-  const value = useMemo(() => ({ ...state, permissionCatalog, hydrated, rolesLoading, rolesLoadError, employeesLoading, workspaceLoading, shipmentStats, shipmentStatsError, ticketStats, ticketLoadError, employeeLoadError, workspaceLoadError, refreshWorkspace, refreshAuditEvents, createEmployee, updateEmployee, toggleEmployeeStatus, setPermissionOverride, toggleRolePermission, assignClient, mutateWorkspace, createProspect, updateProspect, updateProspectStage, convertProspectToClient, createCrmContact, updateCrmContact, setPrimaryCrmContact, createCrmInteraction, createCrmNote, createCrmFollowUp, updateCrmFollowUpStatus, snoozeCrmFollowUp, updateClientRelationshipHealth, refreshEmployees, refreshRoles }), [state, permissionCatalog, hydrated, rolesLoading, rolesLoadError, employeesLoading, workspaceLoading, shipmentStats, shipmentStatsError, ticketStats, ticketLoadError, employeeLoadError, workspaceLoadError, refreshWorkspace, refreshAuditEvents, createEmployee, updateEmployee, toggleEmployeeStatus, setPermissionOverride, toggleRolePermission, assignClient, mutateWorkspace, createProspect, updateProspect, updateProspectStage, convertProspectToClient, createCrmContact, updateCrmContact, setPrimaryCrmContact, createCrmInteraction, createCrmNote, createCrmFollowUp, updateCrmFollowUpStatus, snoozeCrmFollowUp, updateClientRelationshipHealth, refreshEmployees, refreshRoles]);
+  const value = useMemo(() => ({ ...state, accessWritePending, permissionCatalog, hydrated, rolesLoading, rolesLoadError, employeesLoading, workspaceLoading, shipmentStats, shipmentStatsError, ticketStats, ticketLoadError, employeeLoadError, workspaceLoadError, refreshWorkspace, refreshAuditEvents, createEmployee, updateEmployee, toggleEmployeeStatus, setPermissionOverride, toggleRolePermission, assignClient, mutateWorkspace, createProspect, updateProspect, updateProspectStage, convertProspectToClient, createCrmContact, updateCrmContact, setPrimaryCrmContact, createCrmInteraction, createCrmNote, createCrmFollowUp, updateCrmFollowUpStatus, snoozeCrmFollowUp, updateClientRelationshipHealth, refreshEmployees, refreshRoles }), [state, accessWritePending, permissionCatalog, hydrated, rolesLoading, rolesLoadError, employeesLoading, workspaceLoading, shipmentStats, shipmentStatsError, ticketStats, ticketLoadError, employeeLoadError, workspaceLoadError, refreshWorkspace, refreshAuditEvents, createEmployee, updateEmployee, toggleEmployeeStatus, setPermissionOverride, toggleRolePermission, assignClient, mutateWorkspace, createProspect, updateProspect, updateProspectStage, convertProspectToClient, createCrmContact, updateCrmContact, setPrimaryCrmContact, createCrmInteraction, createCrmNote, createCrmFollowUp, updateCrmFollowUpStatus, snoozeCrmFollowUp, updateClientRelationshipHealth, refreshEmployees, refreshRoles]);
   return <AdminContext.Provider value={value}>{children}</AdminContext.Provider>;
 }
 

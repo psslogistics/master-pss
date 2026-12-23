@@ -82,6 +82,7 @@ export interface Role {
   department: string;
   permissionKeys: PermissionKey[];
   color: string;
+  isSystem?: boolean;
 }
 
 export interface PermissionOverride {
@@ -104,6 +105,7 @@ export interface Employee {
   permissionOverrides: PermissionOverride[];
   isSuperAdmin?: boolean;
   identityEnvironment?: "production" | "test" | "unclassified";
+  accessBlockReason?: string;
 }
 
 export function isExplicitTestEmployee(employee: Pick<Employee, "identityEnvironment" | "employeeCode" | "department">): boolean {
@@ -242,6 +244,7 @@ export function isSuperAdmin(employee: Employee | undefined) {
 }
 
 export function getEffectivePermissions(employee: Employee, role: Role | undefined) {
+  if(employee.status!=="Active"||employee.accessBlockReason) return new Set<PermissionKey>();
   if (isSuperAdmin(employee)) return new Set<PermissionKey>(permissions.map((permission) => permission.key));
   const effective = new Set<PermissionKey>(role?.permissionKeys ?? []);
   employee.permissionOverrides.forEach((override) => {

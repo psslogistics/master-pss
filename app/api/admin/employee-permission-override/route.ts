@@ -5,7 +5,7 @@ import { createClient } from "@/lib/supabase/server";
 export async function POST(request: Request) {
   const actor = await requireSuperAdmin();
   const body = await request.json() as { employeeId?: string; permissionKey?: string; mode?: "inherit" | "grant" | "revoke" };
-  if (!body.employeeId || !body.permissionKey || !body.mode) return NextResponse.json({ error: "employeeId, permissionKey, and mode are required" }, { status: 400 });
+  if (!body.employeeId || !body.permissionKey || !body.mode || !["inherit","grant","revoke"].includes(body.mode)) return NextResponse.json({ error: "employeeId, permissionKey, and mode are required" }, { status: 400 });
   const supabase = await createClient();
   const { data: permission } = await supabase.from("permissions").select("permission_key").eq("permission_key", body.permissionKey).eq("panel", "admin").eq("assignable_to_employee", true).maybeSingle();
   if (!permission) return NextResponse.json({ error: "This is not an assignable Admin permission." }, { status: 400 });
@@ -35,5 +35,7 @@ export async function POST(request: Request) {
     const rollback = await supabase.rpc("set_employee_permission_override", { target_employee_user_id: body.employeeId, target_permission_key: body.permissionKey, target_mode: previousOverride?.mode ?? "inherit" });
     return NextResponse.json({ error: rollback.error ? "Permission changed, but audit recording and rollback both failed. Escalate this event immediately." : "Permission change was rolled back because its audit event could not be recorded." }, { status: 500 });
   }
-  return NextResponse.json({ ok: true });
+  const {data: confirmed,error: confirmationError} = await supabase.from("employee_permission_overrides").select("mode").eq("employee_user_id",body.employeeId).eq("permission_key",body.permissionKey).maybeSingle();
+  if(confirmationError || (confirmed?.mode ?? "inherit")!==body.mode) return NextResponse.json({error:"The permission override could not be confirmed after saving. Refresh and reconcile before retrying."},{status:409});
+  return NextResponse.json({ ok:true, employeeId:body.employeeId, permissionKey:body.permissionKey, mode:body.mode });
 }

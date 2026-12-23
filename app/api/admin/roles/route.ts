@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireSuperAdmin } from "@/lib/auth/server";
 import { createClient } from "@/lib/supabase/server";
+import { readAllPages } from "@/lib/read-all-pages";
 
 type RolePayload = { name?: string; description?: string; permissionKeys?: string[]; roleId?: string; permissionKey?: string; enabled?: boolean };
 
@@ -12,9 +13,9 @@ export async function GET() {
   await requireSuperAdmin();
   const supabase = await createClient();
   const [{ data: roles, error: rolesError }, { data: links, error: linksError }, { data: permissions, error: permissionsError }] = await Promise.all([
-    supabase.from("roles").select("id,role_code,name,description,scope,is_system").in("scope", ["employee", "system"]).order("name"),
-    supabase.from("role_permissions").select("role_id,permission_key"),
-    supabase.from("permissions").select("permission_key,label,description,permission_group,panel,resource,action,route,assignable_to_employee,audience,sensitivity,scope_kind").eq("panel", "admin").order("permission_group").order("resource").order("action").order("label"),
+    readAllPages((from,to) => supabase.from("roles").select("id,role_code,name,description,scope,is_system").in("scope", ["employee", "system"]).order("name").order("id").range(from,to)),
+    readAllPages((from,to) => supabase.from("role_permissions").select("role_id,permission_key").order("role_id").order("permission_key").range(from,to)),
+    readAllPages((from,to) => supabase.from("permissions").select("permission_key,label,description,permission_group,panel,resource,action,route,assignable_to_employee,audience,sensitivity,scope_kind").eq("panel", "admin").order("permission_group").order("resource").order("action").order("label").order("permission_key").range(from,to)),
   ]);
   if (rolesError || linksError || permissionsError) return NextResponse.json({ error: rolesError?.message ?? linksError?.message ?? permissionsError?.message }, { status: 400 });
   return NextResponse.json({ roles: roles ?? [], rolePermissions: links ?? [], permissions: permissions ?? [] });
@@ -63,18 +64,20 @@ export async function PATCH(request: Request) {
   if (!role || role.scope !== "employee" || role.is_system) return NextResponse.json({ error: "Only non-system employee roles can receive Admin permissions." }, { status: 400 });
   const { data: permission } = await supabase.from("permissions").select("permission_key").eq("permission_key", body.permissionKey).eq("panel", "admin").eq("assignable_to_employee", true).maybeSingle();
   if (!permission) return NextResponse.json({ error: "This is not an assignable Admin permission." }, { status: 400 });
-  const { data: previousLink } = await supabase.from("role_permissions").select("role_id,permission_key").eq("role_id", body.roleId).eq("permission_key", body.permissionKey).maybeSingle();
+  const { data: previousLink, error: previousLinkError } = await supabase.from("role_permissions").select("role_id,permission_key").eq("role_id", body.roleId).eq("permission_key", body.permissionKey).maybeSingle();
+  if (previousLinkError) return NextResponse.json({error:"Unable to read the current role permission. No change was made."},{status:503});
   const result = body.enabled
     ? await supabase.from("role_permissions").upsert({ role_id: body.roleId, permission_key: body.permissionKey })
     : await supabase.from("role_permissions").delete().eq("role_id", body.roleId).eq("permission_key", body.permissionKey);
   if (result.error) return NextResponse.json({ error: result.error.message }, { status: 400 });
   const { error: auditError } = await supabase.from("admin_audit_events").insert({ actor_user_id: actor.userId, action: body.enabled ? "Granted role permission" : "Removed role permission", entity_type: "Role", entity_id: body.roleId, before_state: { permissionKey: previousLink?.permission_key ?? null }, after_state: { permissionKey: body.enabled ? body.permissionKey : null } });
   if (auditError) {
-    if (previousLink) await supabase.from("role_permissions").upsert(previousLink);
-    else await supabase.from("role_permissions").delete().eq("role_id", body.roleId).eq("permission_key", body.permissionKey);
-    return NextResponse.json({ error: "Permission change was rolled back because its audit event could not be recorded." }, { status: 500 });
+    const rollback = previousLink ? await supabase.from("role_permissions").upsert(previousLink) : await supabase.from("role_permissions").delete().eq("role_id", body.roleId).eq("permission_key", body.permissionKey);
+    return NextResponse.json({ error: rollback.error ? "Permission audit and rollback both failed. Reconcile this role immediately." : "Permission change was rolled back because its audit event could not be recorded." }, { status: 500 });
   }
-  return NextResponse.json({ ok: true });
+  const {data: confirmed,error: confirmationError} = await supabase.from("role_permissions").select("role_id,permission_key").eq("role_id",body.roleId).eq("permission_key",body.permissionKey).maybeSingle();
+  if(confirmationError || Boolean(confirmed)!==body.enabled) return NextResponse.json({error:"The role permission could not be confirmed after saving. Refresh and reconcile before retrying."},{status:409});
+  return NextResponse.json({ ok:true, roleId:body.roleId, permissionKey:body.permissionKey, enabled:body.enabled });
 }
 
 export async function DELETE(request: Request) {
@@ -99,5 +102,7 @@ export async function DELETE(request: Request) {
     if (links?.length) await supabase.from("role_permissions").insert(links);
     return NextResponse.json({ error: "Role deletion was rolled back because its audit event could not be recorded." }, { status: 500 });
   }
-  return NextResponse.json({ ok: true });
+  const {data: remains,error: confirmationError}=await supabase.from("roles").select("id").eq("id",body.roleId).maybeSingle();
+  if(confirmationError || remains) return NextResponse.json({error:"Role deletion could not be confirmed. Refresh before retrying."},{status:409});
+  return NextResponse.json({ok:true,roleId:body.roleId});
 }

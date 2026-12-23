@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server'
 import { requireSuperAdmin } from '@/lib/auth/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
+import { readAllPages } from '@/lib/read-all-pages'
 
 const workspaceSlugPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
 const reservedWorkspaceSlugs = new Set(['www', 'api', 'employee', 'client', 'admin', 'master', 'auth'])
@@ -14,13 +15,14 @@ export async function GET() {
   await requireSuperAdmin()
   const supabase = await createClient()
   const [{ data: employees, error: employeeError }, { data: profiles, error: profileError }, { data: assignments, error: roleError }] = await Promise.all([
-    supabase.from('employee_profiles').select('user_id,employee_code,department,workspace_slug,employment_status,joined_at,last_active_at,identity_environment').order('employee_code'),
-    supabase.from('profiles').select('id,email,display_name,phone,status,must_change_password'),
-    supabase.from('user_roles').select('user_id,is_active,role:roles(id,role_code,name)'),
+    readAllPages((from,to)=>supabase.from('employee_profiles').select('user_id,employee_code,department,workspace_slug,employment_status,joined_at,last_active_at,identity_environment').order('employee_code').order('user_id').range(from,to)),
+    readAllPages((from,to)=>supabase.from('profiles').select('id,email,display_name,phone,status,must_change_password').order('id').range(from,to)),
+    readAllPages((from,to)=>supabase.from('user_roles').select('user_id,is_active,role:roles(id,role_code,name)').eq('is_active',true).order('user_id').order('role_id').range(from,to)),
   ])
   if (employeeError || profileError || roleError) return NextResponse.json({ error: employeeError?.message ?? profileError?.message ?? roleError?.message ?? 'Unable to load employees' }, { status: 400 })
   const profileById = new Map((profiles ?? []).map((profile) => [profile.id, profile]))
-  const assignmentById = new Map((assignments ?? []).map((assignment) => [assignment.user_id, assignment]))
+  const assignmentById = new Map<string, NonNullable<typeof assignments>[number]>()
+  for(const assignment of assignments??[]){ const current=assignmentById.get(assignment.user_id); const role=Array.isArray(assignment.role)?assignment.role[0]:assignment.role; if(!current||role?.role_code==='super_admin')assignmentById.set(assignment.user_id,assignment) }
   return NextResponse.json({ employees: (employees ?? []).map((employee) => ({ ...employee, profile: profileById.get(employee.user_id) ?? null, assignment: assignmentById.get(employee.user_id) ?? null })) })
 }
 

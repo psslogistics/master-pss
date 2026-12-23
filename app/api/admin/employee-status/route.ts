@@ -42,5 +42,10 @@ export async function POST(request: Request) {
     if (employeeRollback.error || profileRollback.error) return NextResponse.json({ error: "Audit recording failed and access rollback was incomplete. Reconcile this employee before further access changes." }, { status: 500 });
     return NextResponse.json({ error: "Employee access was rolled back because its audit event could not be recorded." }, { status: 500 });
   }
-  return NextResponse.json({ ok: true, status: nextStatus });
+  const [confirmedEmployee,confirmedProfile] = await Promise.all([
+    admin.from("employee_profiles").select("employment_status").eq("user_id",body.userId).maybeSingle(),
+    admin.from("profiles").select("status").eq("id",body.userId).maybeSingle(),
+  ]);
+  if(confirmedEmployee.error || confirmedProfile.error || confirmedEmployee.data?.employment_status!==nextStatus || confirmedProfile.data?.status!==(body.disabled?"suspended":"active")) return NextResponse.json({error:"Employee access could not be confirmed after saving. Refresh and reconcile before retrying."},{status:409});
+  return NextResponse.json({ ok: true, userId:body.userId, status: nextStatus });
 }

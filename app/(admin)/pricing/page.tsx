@@ -157,7 +157,7 @@ function PricingEditor({clientId}: {clientId: string}) {
       const fresh = response.ok && Array.isArray(resultCards.rateCards) && resultCards.rateCards.find(card=>isApprovedFallback(card,clientId)&&sourceMatches(card,sourceStamp));
       if (!fresh) throw new Error("The selected source changed or is unavailable. Reload and review before publishing.");
       if (!mounted.current) return;
-      const result = await pssApi<unknown>("/v1/pricing/versions",{method:"POST",body:JSON.stringify({client_id:clientId,source_rate_card_id:selectedSource.id,source_rate_card_ids:{other:selectedSource.id},status,...payload})});
+      const result = await pssApi<unknown>("/v1/pricing/versions",{method:"POST",body:JSON.stringify({client_id:clientId,source_rate_card_id:selectedSource.id,source_rate_card_ids:{other:selectedSource.id},status,expected_active_version_id:versions.find(version=>version.status==="active")?.id??null,expected_source_rate_card_updated_at:selectedSource.updated_at,...payload})});
       requireVersionAck(result,clientId,status);
       setChargeRevision(revision=>revision+1);
       setNotice(status==="draft"?"Shared pricing draft saved. It is not active for bookings.":"Shared baseline published. Review exact courier workbooks separately below.");
@@ -170,7 +170,7 @@ function PricingEditor({clientId}: {clientId: string}) {
     try {
       await verifyCurrentPricingHistory(pssApi,clientId,versions);
       if (!mounted.current) return;
-      const result = await pssApi<unknown>(`/v1/pricing/versions/${encodeURIComponent(versionId)}/publish`,{method:"POST",body:"{}"});
+      const result = await pssApi<unknown>(`/v1/pricing/versions/${encodeURIComponent(versionId)}/publish`,{method:"POST",body:JSON.stringify({expected_active_version_id:versions.find(version=>version.status==="active")?.id??null})});
       requireVersionAck(result,clientId,"active",versionId);
       setChargeRevision(revision=>revision+1); setNotice("Draft pricing version published.");
     } catch(error){ setNotice(error instanceof Error?error.message:"Unable to publish pricing draft."); }

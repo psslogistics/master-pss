@@ -93,7 +93,7 @@ assert.equal(button("Save draft").disabled,true);assert.equal(document.querySele
 await action(()=>choose(sourceSelect(),"b-source"));
 assert.equal(document.querySelector('input[aria-label="other N1 to N1 rate per kg"]').value,"25");
 await action(()=>button("Save draft").click());
-assert.equal(postCalls.length,1);assert.equal(postCalls[0].client_id,"b");assert.equal(postCalls[0].minimum_weight_kg,31);assert.equal(postCalls[0].volumetric_divisor,2832);
+assert.equal(postCalls.length,1);assert.equal(postCalls[0].client_id,"b");assert.equal(postCalls[0].minimum_weight_kg,31);assert.equal(postCalls[0].volumetric_divisor,2832);assert.equal(postCalls[0].expected_active_version_id,"b-version");assert.equal(postCalls[0].expected_source_rate_card_updated_at,"2026-12-24T10:00:00Z");
 assert.deepEqual(postCalls[0].rate_matrices.other,matrix(25));assert.deepEqual(postCalls[0].rate_matrices.EXACT_COURIER,matrix(9));assert.equal(postCalls[0].charge_rules.find(r=>r.code==="fm").enabled,false);
 assert.match(text(),/Shared pricing draft saved/);
 await action(()=>choose(sourceSelect(),"b-source"));

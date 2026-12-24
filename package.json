@@ -3,13 +3,27 @@
   "version": "0.1.0",
   "private": true,
   "overrides": {
-    "fast-uri": ">=3.1.6",
+    "fast-uri": "4.2.3",
     "hono": ">=4.13.5",
     "js-yaml": ">=4.3.2",
     "nanoid": "3.3.18",
     "qs": ">=6.16.0",
     "source-map-js": "1.2.2",
-    "semver@^7": "7.8.6"
+    "semver@^7": "7.8.6",
+    "cross-spawn@^7": "7.1.2",
+    "proxy-addr": "2.0.8",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "body-parser@^2": "2.4.0",
+    "brace-expansion@^1": "1.1.21",
+    "brace-expansion@^5": "5.0.12",
+    "undici@^7": "7.30.1",
+    "zod@^4": "4.6.7",
+    "systeminformation@^5": "5.33.16",
+    "ip-address@^10": "10.7.4",
+    "semver@^6": "6.3.2",
+    "typescript-eslint": "8.77.0",
+    "baseline-browser-mapping": "2.11.13",
+    "caniuse-lite": "1.0.30001809"
   },
   "scripts": {
     "dev": "next dev",
@@ -37,7 +51,7 @@
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "16.4.6",
-    "shadcn": "^4.21.0",
+    "shadcn": "4.24.1",
     "tailwindcss": "^4",
     "typescript": "^5"
   }

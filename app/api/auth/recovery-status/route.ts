@@ -1,12 +1,20 @@
-import { NextResponse } from 'next/server';
-import { cookies } from 'next/headers';
-import { createClient } from '@/lib/supabase/server';
+import { NextResponse } from "next/server";
+import { cookies } from "next/headers";
+import { createClient } from "@/lib/supabase/server";
+import { RECOVERY_COOKIE, signPasswordContext, validPasswordContext, verifiedPasswordActor } from "@/lib/auth/password-recovery";
 
+const noStore = { "Cache-Control": "no-store" };
 export async function GET(request: Request) {
-  const supabase = await createClient(); const { data: { user } } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ allowed: false }, { status: 401 });
-  const required = new URL(request.url).searchParams.get('required') === '1';
-  if (required) { const { data: profile } = await supabase.from('profiles').select('must_change_password').eq('id', user.id).maybeSingle(); if (profile?.must_change_password !== true) return NextResponse.json({ allowed: false }, { status: 403 }); }
-  else if ((await cookies()).get('pss_password_recovery')?.value !== '1') return NextResponse.json({ allowed: false }, { status: 401 });
-  return NextResponse.json({ allowed: true });
+  try {
+    const supabase = await createClient();
+    const actor = await verifiedPasswordActor(supabase);
+    if (!actor) return NextResponse.json({ allowed: false }, { status: 401, headers: noStore });
+    const required = new URL(request.url).searchParams.get("required") === "1";
+    if (required ? !actor.mustChangePassword : !validPasswordContext((await cookies()).get(RECOVERY_COOKIE)?.value,actor,"recovery")) {
+      return NextResponse.json({ allowed: false }, { status: 403, headers: noStore });
+    }
+    return NextResponse.json({ allowed: true, user_id:actor.userId, contextToken:signPasswordContext(actor,required?"required-submit":"recovery-submit") },{headers:noStore});
+  } catch {
+    return NextResponse.json({allowed:false,error:"Unable to verify password reset setup. Try again."},{status:503,headers:noStore});
+  }
 }

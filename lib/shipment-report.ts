@@ -1,3 +1,4 @@
+import { csvCell } from "./csv.ts";
 import { indiaBookingDay } from "./operations-insights.ts";
 export type ShipmentReportRow = {
   id: string;
@@ -47,13 +48,6 @@ export function filterShipmentReportRows(rows: ShipmentReportRow[], filters: Shi
     if (filters.dateTo && (!booked || booked > filters.dateTo)) return false;
     return !needle || shipmentReportColumns.some(([, value]) => String(value(row) ?? "").toLowerCase().includes(needle));
   });
-}
-
-function csvCell(value: unknown) {
-  const raw = value === null || value === undefined ? "" : String(value);
-  // Prevent spreadsheet programs from evaluating shipment/client data as formulas.
-  const text = /^[\s\u0000-\u001f]*[=+@-]/.test(raw) ? `'${raw}` : raw;
-  return `"${text.replaceAll('"', '""')}"`;
 }
 
 export function shipmentReportCsv(rows: ShipmentReportRow[], generatedAt: string, clientName: (id: string) => string) {

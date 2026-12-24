@@ -1,4 +1,5 @@
 "use client";
+import { csvRows } from "@/lib/csv";
 
 import NextLink from "next/link";
 import { useEffect, useMemo, useRef, useState, type ComponentProps } from "react";
@@ -182,8 +183,7 @@ export default function AdminDashboard() {
   }
 
   function exportSummary() {
-    const rows = liveActions.map((item) => [item.severity, item.category, item.title, item.entity, item.owner, item.age].join(","));
-    const csv = `Severity,Category,Action,Entity,Owner,Age\n${rows.join("\n")}`;
+    const csv = csvRows([["Severity", "Category", "Action", "Entity", "Owner", "Age"], ...liveActions.map(item => [item.severity,item.category,item.title,item.entity,item.owner,item.age])]);
     const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
     const anchor = document.createElement("a");
     anchor.href = url;

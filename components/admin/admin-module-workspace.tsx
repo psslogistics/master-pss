@@ -1,4 +1,5 @@
 "use client";
+import { csvRows } from "@/lib/csv";
 import { clientOptions } from "@/lib/client-identity";
 
 import { useEffect, useMemo, useState } from "react";
@@ -74,7 +75,7 @@ export default function AdminModuleWorkspace({ module }: { module: SerializableA
 
   function exportRecords() {
     const keys = [...new Set(filtered.flatMap((row) => Object.keys(row)))];
-    const csv = [keys.join(","), ...filtered.map((row) => keys.map((key) => JSON.stringify(row[key] ?? "")).join(","))].join("\n");
+    const csv = csvRows([keys, ...filtered.map(row => keys.map(key => typeof row[key] === "object" && row[key] !== null ? JSON.stringify(row[key]) : row[key] ?? ""))]);
     const link = document.createElement("a");
     link.href = `data:text/csv;charset=utf-8,${encodeURIComponent(csv)}`;
     link.download = `${module.href.slice(1).replaceAll("/", "-") || "export"}.csv`;

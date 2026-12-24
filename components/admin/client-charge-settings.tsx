@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { pssApi } from "@/lib/pss-api";
+import { requireVersionAck } from "@/lib/pricing-editor";
 import { SourceChargeEvidence, type SourceReview } from "./source-charge-evidence";
 
 const requiredSourceRules = ["docket","fuel","minimum_freight","fm","oda","fov","rov","owner_risk","carrier_risk","rto","green_tax","cod_fee","appointment_delivery","csd_army_mall"];
@@ -68,9 +69,9 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
   useEffect(() => {
     if (!versionId) return;
     let mounted = true;
-    void pssApi<{ data: { version: { gst_percent?: number; minimum_weight_kg?: number }; courier_charge_overrides: typeof accounts; default_client_charge_rules: Stored[] } }>("/v1/pricing/versions/" + encodeURIComponent(versionId)).then(result => {
+    void pssApi<{ data: { version: { id?: string; client_id?: string; status?: string; gst_percent?: number; minimum_weight_kg?: number }; courier_charge_overrides: typeof accounts; default_client_charge_rules: Stored[] } }>("/v1/pricing/versions/" + encodeURIComponent(versionId),{cache:"no-store"}).then(result => {
       if (!mounted) return;
-      if (!result.data.courier_charge_overrides) { setStatus("Courier pricing is not available on the pricing server yet."); return; }
+      if (result.data?.version?.id!==versionId || result.data.version.client_id!==clientId || result.data.version.status!=="active" || !result.data.courier_charge_overrides || !Array.isArray(result.data.default_client_charge_rules)) { setStatus("Courier pricing is not available on the pricing server yet."); return; }
       setDefaultGst(result.data.version.gst_percent ?? 18);
       setDefaultWeight(result.data.version.minimum_weight_kg ?? 20);
       setAccounts(result.data.courier_charge_overrides);
@@ -78,7 +79,7 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
       setLoaded(true);
     }).catch(() => { if (mounted) setStatus("Could not load current charges. Refresh before editing."); });
     return () => { mounted = false; };
-  }, [versionId]);
+  }, [versionId,clientId]);
 
   const selectScope = (value: string) => {
     const existing = accounts[value];
@@ -173,10 +174,12 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
       const path = "/v1/pricing/versions/" + encodeURIComponent(versionId) + "/client-charges";
       if (previewOnly) {
         const result = await pssApi<{ data: { token: string; cases: Comparison[] } }>(path, { method: "POST", body: JSON.stringify({ ...payload, preview_only: true }) });
+        if (!result.data || typeof result.data.token!=="string" || !result.data.token || !Array.isArray(result.data.cases) || !result.data.cases.length || result.data.cases.some(row=>!row.name||!Number.isFinite(row.before?.total)||!Number.isFinite(row.after?.total)||!Array.isArray(row.before.lines)||!Array.isArray(row.after.lines))) throw Error("The comparison service did not return verified cases.");
         setComparison({ ...result.data, payload: fingerprint }); setStatus("Comparison calculated without changing active pricing."); return;
       }
       if (!comparison || fingerprint !== comparison.payload) { setComparison(null); setStatus("Run the comparison on these exact terms before publishing."); return; }
-      await pssApi(path, { method: "POST", body: JSON.stringify({ ...payload, review_token: comparison.token }) });
+      const result = await pssApi<unknown>(path, { method: "POST", body: JSON.stringify({ ...payload, review_token: comparison.token }) });
+      requireVersionAck(result,clientId,"active",undefined,scope);
       setDirty(false); onSaved();
     } catch (error) { setStatus(error instanceof Error ? error.message : "Could not save charges. Refresh before retrying."); }
     finally { setSaving(false); }
@@ -187,9 +190,10 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
     if (!window.confirm("Restore the selected historic rates for " + scope + " for future quotes only? Other couriers and existing invoices will not change.")) return;
     setSaving(true); setStatus("");
     try {
-      await pssApi("/v1/pricing/versions/" + encodeURIComponent(versionId) + "/restore-courier", {
+      const result = await pssApi<unknown>("/v1/pricing/versions/" + encodeURIComponent(versionId) + "/restore-courier", {
         method: "POST", body: JSON.stringify({ client_id: clientId, account_scope: scope, restore_version_id: restoreFrom }),
       });
+      requireVersionAck(result,clientId,"active",undefined,scope);
       onSaved();
     } catch (error) { setStatus(error instanceof Error ? error.message : "Could not restore this courier."); }
     finally { setSaving(false); }

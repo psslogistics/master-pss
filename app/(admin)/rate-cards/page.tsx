@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { Download, Upload } from "lucide-react";
 import { useAdmin } from "@/components/admin/admin-provider";
 import { pssApi } from "@/lib/pss-api";
+import { matrixIsValid, sameRates, canonicalRateAccount, type MatrixRow } from "@/lib/pricing-editor";
 import { SourceChargeEvidence, type SourceReview } from "@/components/admin/source-charge-evidence";
 
 type AccountCode = string;
@@ -54,13 +55,14 @@ export default function RateCardsPage() {
       const form = new FormData(); form.set("clientId", clientId); form.set("accountCode", accountCode); form.set("file", file);
       if (validateOnly) form.set("validateOnly", "true");
       const response = await fetch("/api/admin/rate-cards", { method: "POST", body: form });
-      const result = await response.json() as { preview?: RateCardPreview; error?: string };
+      const result = await response.json() as { preview?: RateCardPreview; rateCard?: RateCard & {normalized_matrix_json?: MatrixRow[]}; error?: string };
       if (!response.ok) { setNotice(result.error ?? "Unable to process rate card."); return; }
       if (validateOnly) {
-        if (!result.preview) { setNotice("No matrix preview was returned."); return; }
+        if (!result.preview || result.preview.accountCode!==canonicalRateAccount(accountCode) || result.preview.filename!==file.name || !matrixIsValid(result.preview.rows) || result.preview.laneCount!==result.preview.rows.length || !Array.isArray(result.preview.zeroLanes) || result.preview.zeroLanes.length!==result.preview.rows.filter(row=>row.rate_per_kg===0).length) { setNotice("No verified matrix preview was returned for this exact file and account."); return; }
         setPreview(result.preview);
         return;
       }
+      if (!result.rateCard?.id || result.rateCard.client_id!==clientId || result.rateCard.account_code!==canonicalRateAccount(accountCode) || result.rateCard.original_filename!==file.name || result.rateCard.normalization_status!=="normalized" || !preview || !Array.isArray(result.rateCard.normalized_matrix_json) || !sameRates(preview.rows,result.rateCard.normalized_matrix_json)) { setNotice("The source save was not confirmed against the reviewed client, courier and rates. Verify the saved list before retrying."); await load(); return; }
       setFile(null); setPreview(null); if (fileInputRef.current) fileInputRef.current.value = "";
       setNotice("Source card saved for pricing review. Saving does not publish a pricing version.");
       await load();

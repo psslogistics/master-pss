@@ -3,12 +3,10 @@ import { requireSuperAdmin } from '@/lib/auth/server'
 import { createAdminClient } from '@/lib/supabase/admin'
 import { createClient } from '@/lib/supabase/server'
 import { readAllPages } from '@/lib/read-all-pages'
-
-const workspaceSlugPattern = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/
-const reservedWorkspaceSlugs = new Set(['www', 'api', 'employee', 'client', 'admin', 'master', 'auth'])
+import { normalizeWorkspaceSlug } from '@/lib/employee-workspace'
 
 function validWorkspaceSlug(slug: string | null | undefined) {
-  return !slug || (workspaceSlugPattern.test(slug) && !reservedWorkspaceSlugs.has(slug))
+  return !slug || normalizeWorkspaceSlug(slug) === slug
 }
 
 export async function GET() {
@@ -32,6 +30,7 @@ export async function POST(request: Request) {
   const email = body.email?.trim().toLowerCase()
   const name = body.name?.trim()
   const employeeCode = (body.employeeId ?? body.employeeCode)?.trim().toUpperCase()
+  if (body.workspaceSlug !== undefined && body.workspaceSlug !== null && typeof body.workspaceSlug !== 'string') return NextResponse.json({ error: 'Invalid workspace slug' }, { status: 400 })
   const workspaceSlug = body.workspaceSlug?.trim().toLowerCase()
   if (!email || !name || (!body.roleId && !body.roleCode) || !body.temporaryPassword) return NextResponse.json({ error: 'name, email, roleId, and temporaryPassword are required' }, { status: 400 })
   if (!/^\S+@\S+\.\S+$/.test(email)) return NextResponse.json({ error: 'Enter a valid work email' }, { status: 400 })
@@ -52,6 +51,11 @@ export async function POST(request: Request) {
   if (employeeCode) {
     const { data: existingEmployee } = await supabase.from('employee_profiles').select('user_id').eq('employee_code', employeeCode).maybeSingle()
     if (existingEmployee) return NextResponse.json({ error: 'This employee ID is already in use' }, { status: 409 })
+  }
+  if (workspaceSlug) {
+    const { data: existingWorkspace, error: workspaceLookupError } = await admin.from('employee_profiles').select('user_id').eq('workspace_slug', workspaceSlug).maybeSingle()
+    if (workspaceLookupError) return NextResponse.json({ error: 'Unable to verify workspace availability' }, { status: 503 })
+    if (existingWorkspace) return NextResponse.json({ error: 'This workspace slug is already assigned' }, { status: 409 })
   }
   const { data: existingProfile } = await supabase.from('profiles').select('id').eq('email', email).maybeSingle()
   if (existingProfile) return NextResponse.json({ error: 'An account with this work email already exists' }, { status: 409 })
@@ -89,9 +93,9 @@ export async function PATCH(request: Request) {
   if (!userId || !name || !email || !body.roleId) return NextResponse.json({ error: 'userId, name, email, and roleId are required' }, { status: 400 })
   if (!/^\S+@\S+\.\S+$/.test(email)) return NextResponse.json({ error: 'Enter a valid work email' }, { status: 400 })
   const employeeCode = body.employeeCode?.trim().toUpperCase() || null
-  const workspaceSlug = body.workspaceSlug?.trim().toLowerCase() || null
+  if (body.workspaceSlug !== undefined && body.workspaceSlug !== null && typeof body.workspaceSlug !== 'string') return NextResponse.json({ error: 'Invalid workspace slug' }, { status: 400 })
+  let workspaceSlug = body.workspaceSlug?.trim().toLowerCase() || null
   if (employeeCode && !/^[A-Z0-9][A-Z0-9-]{2,31}$/.test(employeeCode)) return NextResponse.json({ error: 'Employee ID may contain uppercase letters, numbers, and hyphens' }, { status: 400 })
-  if (!validWorkspaceSlug(workspaceSlug)) return NextResponse.json({ error: 'Workspace slug must be 1-63 lowercase characters, numbers, or hyphens and cannot use a reserved host name' }, { status: 400 })
   let admin: ReturnType<typeof createAdminClient>
   try { admin = createAdminClient() } catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : 'Server provisioning is not configured' }, { status: 503 }) }
   const supabase = await createClient()
@@ -104,6 +108,13 @@ export async function PATCH(request: Request) {
   ])
   if (previousEmployeeError || previousProfileError || previousRoleError) return NextResponse.json({ error: 'Unable to read the employee’s current values before editing.' }, { status: 500 })
   if (!previousEmployee || !previousProfile || !previousRole) return NextResponse.json({ error: 'Employee account is incomplete and cannot be safely edited.' }, { status: 409 })
+  if (body.workspaceSlug === previousEmployee.workspace_slug) workspaceSlug = previousEmployee.workspace_slug
+  if (workspaceSlug !== previousEmployee.workspace_slug && !validWorkspaceSlug(workspaceSlug)) return NextResponse.json({ error: 'Workspace slug must be 1-63 lowercase characters, numbers, or hyphens and cannot use a reserved host name' }, { status: 400 })
+  if (workspaceSlug && workspaceSlug !== previousEmployee.workspace_slug) {
+    const { data: existingWorkspace, error: workspaceLookupError } = await admin.from('employee_profiles').select('user_id').eq('workspace_slug', workspaceSlug).maybeSingle()
+    if (workspaceLookupError) return NextResponse.json({ error: 'Unable to verify workspace availability' }, { status: 503 })
+    if (existingWorkspace && existingWorkspace.user_id !== userId) return NextResponse.json({ error: 'This workspace slug is already assigned' }, { status: 409 })
+  }
   const [{ error: authError }, { error: profileError }, { error: employeeError }, { error: roleWriteError }] = await Promise.all([
     admin.auth.admin.updateUserById(userId, { email, user_metadata: { account_type: 'employee', full_name: name } }),
     admin.from('profiles').update({ email, display_name: name, phone: body.phone?.trim() || null }).eq('id', userId),

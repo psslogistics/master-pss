@@ -4,6 +4,10 @@ import { createAdminClient } from "@/lib/supabase/admin";
 
 const allowed = new Set(["application/pdf", "text/csv", "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"]);
 const MAX_BYTES = 10 * 1024 * 1024;
+const MAX_EXPANDED_ENTRY = 12 * 1024 * 1024;
+const MAX_EXPANDED_WORKBOOK = 40 * 1024 * 1024;
+const MAX_WORKBOOK_CELLS = 250_000;
+const XLSX_LIMIT = "The workbook is damaged or exceeds the supported review limits. Export one complete CSV/XLSX matrix and try again. No rates were changed.";
 type AccountCode = string;
 type MatrixRow = { origin_zone: string; destination_zone: string; rate_per_kg: number };
 const LEGACY_ZONES = ["N1", "N2", "E", "NE", "W1", "W2", "S1", "S2", "Central"];
@@ -22,8 +26,9 @@ function requiredRate(value: unknown): number | null {
 
 function csvRows(text: string): string[][] {
   text = text.replace(/^\uFEFF/, "");
-  const rows: string[][] = []; let row: string[] = []; let cell = ""; let quoted = false; let closed = false;
-  const finishCell = () => { row.push(cell.trim()); cell = ""; closed = false; };
+  const rows: string[][] = []; let row: string[] = []; let cell = ""; let quoted = false; let closed = false; let totalCells=0;
+  const finishCell = () => { if(++totalCells>MAX_WORKBOOK_CELLS || row.length>=256) throw new Error(XLSX_LIMIT); row.push(cell.trim()); cell = ""; closed = false; };
+  const finishRow = () => { if(rows.length>=20000) throw new Error(XLSX_LIMIT); rows.push(row); row=[]; };
   for (let i = 0; i < text.length; i++) {
     const c = text[i];
     if (quoted) {
@@ -32,14 +37,14 @@ function csvRows(text: string): string[][] {
       else cell += c;
     } else if (c === ',') finishCell();
     else if (c === '\r' || c === '\n') {
-      finishCell(); rows.push(row); row = [];
+      finishCell(); finishRow();
       if (c === '\r' && text[i + 1] === '\n') i++;
     } else if (c === '"' && !closed && !cell.trim()) { cell = ""; quoted = true; }
     else if (closed ? /\s/.test(c) : c !== '"') cell += c;
     else throw new Error("Malformed quoted CSV cell");
   }
   if (quoted) throw new Error("Unclosed CSV quote");
-  finishCell(); rows.push(row);
+  finishCell(); finishRow();
   return rows;
 }
 
@@ -135,28 +140,56 @@ function xmlText(value: string) { return value.replace(/<[^>]+>/g, "").replace(/
 
 function cellColumn(reference: string) { const letters = reference.replace(/\d/g, ""); return letters.split("").reduce((sum, letter) => sum * 26 + letter.charCodeAt(0) - 64, 0) - 1; }
 
-async function inflateRaw(bytes: Uint8Array) {
+async function inflateRaw(bytes: Uint8Array, expectedSize: number, maxBytes: number) {
   const stream = new DecompressionStream("deflate-raw" as CompressionFormat);
-  const response = new Response(new Blob([bytes.slice().buffer as ArrayBuffer]).stream().pipeThrough(stream));
-  return new Uint8Array(await response.arrayBuffer());
+  const reader = new Blob([bytes.slice().buffer as ArrayBuffer]).stream().pipeThrough(stream).getReader();
+  const chunks: Uint8Array[] = []; let total = 0;
+  try {
+    while (true) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > expectedSize || total > maxBytes) throw new Error(XLSX_LIMIT);
+      chunks.push(value);
+    }
+  } catch(error) { await reader.cancel().catch(() => {}); throw error; }
+  finally { reader.releaseLock(); }
+  if (total !== expectedSize) throw new Error(XLSX_LIMIT);
+  const output = new Uint8Array(total); let offset = 0;
+  for (const chunk of chunks) { output.set(chunk, offset); offset += chunk.length; }
+  return output;
 }
 
 async function zipEntries(bytes: Uint8Array) {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   let eocd = -1;
-  for (let index = bytes.length - 22; index >= Math.max(0, bytes.length - 65557); index -= 1) if (view.getUint32(index, true) === 0x06054b50) { eocd = index; break; }
-  if (eocd < 0) throw new Error("XLSX archive directory is missing");
-  const count = view.getUint16(eocd + 10, true); const directoryOffset = view.getUint32(eocd + 16, true); const entries = new Map<string, Uint8Array>(); let cursor = directoryOffset;
+  for (let index = bytes.length - 22; index >= Math.max(0, bytes.length - 65557); index -= 1) if (view.getUint32(index, true) === 0x06054b50 && index + 22 + view.getUint16(index + 20, true) === bytes.length) { eocd = index; break; }
+  if (eocd < 0) throw new Error(XLSX_LIMIT);
+  const count = view.getUint16(eocd + 10, true), directorySize = view.getUint32(eocd + 12, true), directoryOffset = view.getUint32(eocd + 16, true);
+  if (view.getUint16(eocd + 4, true) || view.getUint16(eocd + 6, true) || view.getUint16(eocd + 8, true) !== count || count < 1 || count > 1024 || directoryOffset + directorySize !== eocd) throw new Error(XLSX_LIMIT);
+  const entries = new Map<string, Uint8Array>(); const seen = new Set<string>(); let cursor = directoryOffset, expanded = 0;
   for (let index = 0; index < count; index += 1) {
-    if (view.getUint32(cursor, true) !== 0x02014b50) throw new Error("XLSX archive entry is invalid");
-    const method = view.getUint16(cursor + 10, true); const compressedSize = view.getUint32(cursor + 20, true); const nameLength = view.getUint16(cursor + 28, true); const extraLength = view.getUint16(cursor + 30, true); const commentLength = view.getUint16(cursor + 32, true); const localOffset = view.getUint32(cursor + 42, true); const name = new TextDecoder().decode(bytes.slice(cursor + 46, cursor + 46 + nameLength));
-    const localNameLength = view.getUint16(localOffset + 26, true); const localExtraLength = view.getUint16(localOffset + 28, true); const compressed = bytes.slice(localOffset + 30 + localNameLength + localExtraLength, localOffset + 30 + localNameLength + localExtraLength + compressedSize);
-    entries.set(name, method === 0 ? compressed : method === 8 ? await inflateRaw(compressed) : (() => { throw new Error("Unsupported XLSX compression"); })());
-    cursor += 46 + nameLength + extraLength + commentLength;
+    if (cursor + 46 > eocd || view.getUint32(cursor, true) !== 0x02014b50) throw new Error(XLSX_LIMIT);
+    const flags=view.getUint16(cursor + 8, true), method = view.getUint16(cursor + 10, true), compressedSize = view.getUint32(cursor + 20, true), uncompressedSize=view.getUint32(cursor + 24, true), nameLength = view.getUint16(cursor + 28, true), extraLength = view.getUint16(cursor + 30, true), commentLength = view.getUint16(cursor + 32, true), localOffset = view.getUint32(cursor + 42, true);
+    const next=cursor+46+nameLength+extraLength+commentLength;
+    if (!nameLength || next>eocd || localOffset+30>directoryOffset || (flags&1) || view.getUint16(cursor+34,true)!==0) throw new Error(XLSX_LIMIT);
+    const name = new TextDecoder("utf-8", {fatal:true}).decode(bytes.slice(cursor + 46, cursor + 46 + nameLength));
+    if (seen.has(name)) throw new Error(XLSX_LIMIT); seen.add(name);
+    if (view.getUint32(localOffset,true)!==0x04034b50 || view.getUint16(localOffset+6,true)!==flags || view.getUint16(localOffset+8,true)!==method) throw new Error(XLSX_LIMIT);
+    const localNameLength=view.getUint16(localOffset+26,true), localExtraLength=view.getUint16(localOffset+28,true), dataOffset=localOffset+30+localNameLength+localExtraLength;
+    if(dataOffset+compressedSize>directoryOffset || new TextDecoder("utf-8",{fatal:true}).decode(bytes.slice(localOffset+30,localOffset+30+localNameLength))!==name) throw new Error(XLSX_LIMIT);
+    cursor=next;
+    // Embedded images and unrelated XML cannot consume the parser's expansion budget.
+    if(!/^xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/.test(name)) continue;
+    if(uncompressedSize>MAX_EXPANDED_ENTRY || expanded+uncompressedSize>MAX_EXPANDED_WORKBOOK || (method!==0 && method!==8)) throw new Error(XLSX_LIMIT);
+    const compressed=bytes.slice(dataOffset,dataOffset+compressedSize);
+    const entry=method===0?compressed:await inflateRaw(compressed,uncompressedSize,MAX_EXPANDED_WORKBOOK-expanded);
+    if(entry.byteLength!==uncompressedSize) throw new Error(XLSX_LIMIT);
+    expanded+=entry.byteLength; entries.set(name,entry);
   }
+  if(cursor!==eocd) throw new Error(XLSX_LIMIT);
   return entries;
 }
-
 
 type SourceTerm = { key: string; sheet: string; cells: Array<{ cell: string; value: string }>; extracted?: { unit: string; amount: number; minimum?: number; amountCell: string; minimumCell?: string } };
 type SourceReview = { terms: SourceTerm[]; missing: string[]; warnings: string[] };
@@ -225,6 +258,7 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
   const terms: SourceTerm[] = [];
   const warnings = new Set<string>();
   const found = new Set<string>();
+  let odaAmbiguous=false; const bandClaims=new Set<string>();
   for (const { name, rows } of sheets) {
     // This entry point imports B2B tariffs. A named B2C tab can coexist in the
     // same workbook, but its charges cannot supply missing B2B terms.
@@ -234,7 +268,7 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
     }
     let odaSlabTable = false;
     let table: TermTable | undefined;
-    const odaBands: Array<{ lower: number; upper: number; row: number }> = [];
+    const odaBands: Array<{ lower: number; upper: number; perKg: number; floor: number; row: number }> = [];
     for (const [index, row] of rows.entries()) {
       const header = tableColumns(row);
       if (header) { table = header; odaSlabTable = false; continue; }
@@ -267,7 +301,7 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
       const minimumIndex = structured?.minimum ?? (amountIndex >= 0 && ["owner_risk","carrier_risk","fm","lm","appointment_delivery","green_tax","csd_army_delivery","mall_delivery"].includes(key) ? amountIndex + 1 : -1);
       const sourceAmount = row[amountIndex] ?? "";
       const explicitUnit = chargeUnits.get((row[unitIndex] ?? "").trim().toLowerCase());
-      const unit = key === "minimum_weight" && explicitUnit ? "kg" : explicitUnit ?? (/%\s*$/.test(sourceAmount) ? "percent" : /^(?:₹|INR\s+|Rs\.?\s+)/i.test(sourceAmount.trim()) ? "flat" : undefined);
+      const unit = key === "minimum_weight" ? (explicitUnit === "kg" ? "kg" : undefined) : explicitUnit ?? (/%\s*$/.test(sourceAmount) ? "percent" : /^(?:₹|INR\s+|Rs\.?\s+)/i.test(sourceAmount.trim()) ? "flat" : undefined);
       const amount = termAmount(sourceAmount);
       const minimum = termAmount(row[minimumIndex]);
       const validMinimum = minimumIndex < 0 || !row[minimumIndex]?.trim() || minimum !== null;
@@ -277,9 +311,9 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
       if (odaSlabTable && label === "oda") {
         const [lower, upper, perKg, floor] = Array.from({ length: 4 }, (_, i) => requiredRate(row[labelCol + i + 1]));
         if (lower == null || upper == null || upper <= lower || perKg == null || floor == null) {
-          warnings.add(name + ": ODA band in row " + (index + 1) + " has invalid or missing bounds, rate or minimum.");
+          odaAmbiguous=true; warnings.add(name + ": ODA band in row " + (index + 1) + " has invalid or missing bounds, rate or minimum.");
         } else {
-          odaBands.push({ lower, upper, row: index + 1 });
+          odaBands.push({ lower, upper, perKg, floor, row: index + 1 });
           extracted = { unit: "per kg (ODA band)", amount: perKg, minimum: floor, amountCell: sourceCell(labelCol + 3, index), minimumCell: sourceCell(labelCol + 4, index) };
         }
       }
@@ -291,17 +325,21 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
     odaBands.sort((a, b) => a.lower - b.lower);
     let previous: typeof odaBands[number] | undefined;
     for (const band of odaBands) {
-      if (previous && band.lower < previous.upper) warnings.add(name + ": ODA weight bands overlap in rows " + previous.row + " and " + band.row + ". Review before publishing.");
-      if (previous && band.lower > previous.upper) warnings.add(name + ": Gap between ODA weight bands in rows " + previous.row + " and " + band.row + ". Review before publishing.");
+      if (previous && band.lower < previous.upper) { odaAmbiguous=true; warnings.add(name + ": ODA weight bands overlap in rows " + previous.row + " and " + band.row + ". Review before publishing."); }
+      if (previous && band.lower > previous.upper) { odaAmbiguous=true; warnings.add(name + ": Gap between ODA weight bands in rows " + previous.row + " and " + band.row + ". Review before publishing."); }
       if (!previous || band.upper > previous.upper) previous = band;
     }
+    if(odaBands.length)bandClaims.add(JSON.stringify(odaBands.map(({lower,upper,perKg,floor})=>[lower,upper,perKg,floor])));
     if (terms.length >= 150) break;
   }
+  if(bandClaims.size>1){odaAmbiguous=true;warnings.add("Conflicting ODA weight-band definitions across worksheets. Review before publishing.");}
+  if(odaAmbiguous)found.delete("oda");
   for (const key of found) {
-    if (["oda", "dynamic_fuel", "rounding"].includes(key)) continue;
+    if (["dynamic_fuel", "rounding"].includes(key)) continue;
     const candidates = terms.filter(term => term.key === key && term.extracted);
-    const values = new Set(candidates.map(({ extracted }) => JSON.stringify([extracted!.unit, extracted!.amount, extracted!.minimum])));
-    if (values.size > 1) {
+    const fixed = key === "oda" ? candidates.filter(term => term.extracted!.unit !== "per kg (ODA band)") : candidates;
+    const values = new Set(fixed.map(({ extracted }) => JSON.stringify([extracted!.unit, extracted!.amount, extracted!.minimum])));
+    if (values.size > 1 || (key === "oda" && fixed.length > 0 && fixed.length < candidates.length)) {
       found.delete(key);
       warnings.add("Conflicting source values for " + key.replace(/_/g, " ") + ". Review all matching rows before publishing.");
     }
@@ -313,30 +351,40 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
 }
 
 async function xlsxSheets(bytes: Uint8Array): Promise<Array<{ name: string; rows: string[][] }>> {
-  const entries = await zipEntries(bytes); const workbook = new TextDecoder().decode(entries.get("xl/workbook.xml")); const rels = new TextDecoder().decode(entries.get("xl/_rels/workbook.xml.rels"));
-  const sheets = [...workbook.matchAll(/<sheet\b[^>]*>/gi)].map(match => ({ name: xmlText(match[0].match(/\bname="([^"]+)"/i)?.[1] ?? ""), id: match[0].match(/\br:id="([^"]+)"/i)?.[1] ?? "" })).filter(sheet => sheet.id);
-  if (!sheets.length || sheets.length > 32) throw new Error("XLSX worksheet count is not supported");
+  const entries = await zipEntries(bytes);
+  if (!entries.has("xl/workbook.xml") || !entries.has("xl/_rels/workbook.xml.rels")) throw new Error(XLSX_LIMIT);
+  const workbook = new TextDecoder().decode(entries.get("xl/workbook.xml")); const rels = new TextDecoder().decode(entries.get("xl/_rels/workbook.xml.rels"));
+  const sheets = [...workbook.matchAll(/<sheet\b[^>]*>/gi)].map(match => ({ name: xmlText(match[0].match(/\bname="([^"]+)"/i)?.[1] ?? ""), id: match[0].match(/\br:id="([^"]+)"/i)?.[1] ?? "" }));
+  if (!sheets.length || sheets.length > 32 || sheets.some(sheet=>!sheet.id || !sheet.name) || new Set(sheets.map(sheet=>sheet.id)).size!==sheets.length) throw new Error(XLSX_LIMIT);
   const shared = entries.get("xl/sharedStrings.xml") ? new TextDecoder().decode(entries.get("xl/sharedStrings.xml")) : "";
   const strings = [...shared.matchAll(/<si[\s\S]*?<\/si>/g)].map(match => xmlText(match[0]));
-  const decoded = sheets.flatMap(sheet => {
+  let cellCount = 0; const paths = new Set<string>(); const decoded = sheets.flatMap(sheet => {
     const relation = [...rels.matchAll(/<Relationship\b[^>]*>/gi)].find(item => item[0].match(/\bId="([^"]+)"/i)?.[1] === sheet.id);
     const target = relation?.[0].match(/\bTarget="([^"]+)"/i)?.[1] ?? "";
     const sheetPath = target.startsWith("/") ? target.slice(1) : target.startsWith("xl/") ? target : "xl/" + target;
     const entry = entries.get(sheetPath);
-    if (!entry) return [];
+    if (!entry || paths.has(sheetPath) || !/^xl\/worksheets\/[^/]+\.xml$/.test(sheetPath)) throw new Error(XLSX_LIMIT);
+    paths.add(sheetPath);
     const xml = new TextDecoder().decode(entry);
     const rows: string[][] = [];
     for (const rowMatch of xml.matchAll(/<row\b([^>]*)>([\s\S]*?)<\/row>/g)) {
       const rowIndex = Number(rowMatch[1].match(/\br="(\d+)"/)?.[1] ?? rows.length + 1) - 1;
-      if (rowIndex < 0 || rowIndex >= 20000) throw new Error("XLSX row is outside the supported review range");
+      if (!Number.isSafeInteger(rowIndex) || rowIndex < 0 || rowIndex >= 20000 || rows[rowIndex] !== undefined) throw new Error(XLSX_LIMIT);
       const cells: string[] = [];
       for (const cell of rowMatch[2].matchAll(/<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g)) {
         const attrs = cell[1]; const content = cell[2] ?? "";
-        const index = cellColumn(attrs.match(/\br="([A-Z]+\d+)"/i)?.[1] ?? "A1");
-        if (index >= 256) continue;
+        const reference=attrs.match(/\br="([A-Z]+)(\d+)"/i);
+        if (!reference || Number(reference[2])!==rowIndex+1 || ++cellCount>MAX_WORKBOOK_CELLS) throw new Error(XLSX_LIMIT);
+        const index=cellColumn(reference[1].toUpperCase()+reference[2]);
+        if (!Number.isSafeInteger(index) || index<0 || index>=16384) throw new Error(XLSX_LIMIT);
+        if (index>=256) { if (content.trim()) throw new Error(XLSX_LIMIT); continue; }
+        if (cells[index]!==undefined) throw new Error(XLSX_LIMIT);
+        // Cached formula results are not authoritative; never infer a tariff rate or surcharge from them.
+        if (/<f(?:\s|\/?>)/i.test(content)) { cells[index]="Formula cell: export approved values for review"; continue; }
         const type = attrs.match(/\bt="([^"]+)"/)?.[1];
         const raw = type === "inlineStr" ? xmlText(content) : content.match(/<v>([\s\S]*?)<\/v>/)?.[1] ?? "";
-        cells[index] = type === "s" ? strings[Number(raw)] ?? "" : raw;
+        if (type === "s" && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw)>=strings.length)) throw new Error(XLSX_LIMIT);
+        cells[index] = type === "s" ? strings[Number(raw)] : raw;
       }
       rows[rowIndex] = Array.from(cells, value => value ?? "");
     }
@@ -350,8 +398,10 @@ async function xlsxSheets(bytes: Uint8Array): Promise<Array<{ name: string; rows
 function matrixCandidates(rows: string[][], accountCode: AccountCode): Array<MatrixRow[] | null> {
   const zones = zonesFor(accountCode);
   const headers = rows.flatMap((row, i) => {
-    if (row.length < zones.length + 1) return [];
     const labels = new Set(row.map(cell => cell.trim()));
+    const explicitDirectional = /^(?:from|origin|origin_zone|from_zone|from_to|source_zone)$/.test(termLabel(row[0] ?? "")) && (zones.filter(zone=>labels.has(zone)).length>=2 || row.some(cell=>/^(?:destination|destination_zone|to_zone)$/.test(termLabel(cell))));
+    if (explicitDirectional) return [i];
+    if (row.length < zones.length + 1) return [];
     const explicitIndex = zones.length === STANDARD_ZONES.length && !row[0]?.trim() && row.slice(1, zones.length + 1).every((cell, index) => cell.trim() === String(index));
     return explicitIndex || zones.every(zone => labels.has(zone)) ? [i] : [];
   });
@@ -377,7 +427,7 @@ async function normalizeSource(file: File, accountCode: AccountCode): Promise<{ 
     if (!matrix) return { rows: null, status: "failed" };
     return { rows: matrix, status: "normalized", sourceReview: reviewTerms(sheets) };
   } catch (error) {
-    return { rows: null, status: "failed", ...(error instanceof Error && error.message === MATRIX_CONFLICT ? { issue: MATRIX_CONFLICT } : {}) };
+    return { rows: null, status: "failed", ...(error instanceof Error && [MATRIX_CONFLICT,XLSX_LIMIT].includes(error.message) ? { issue: error.message } : {}) };
   }
 }
 
@@ -420,17 +470,37 @@ export async function POST(request: Request) {
   if (!client) return NextResponse.json({ error: "Client account was not found." }, { status: 404 });
   const matrix = normalized.rows ?? [];
   const zeroLanes = matrix.filter((row) => row.rate_per_kg === 0).map((row) => row.origin_zone + " → " + row.destination_zone);
+  const { data: previous, error: sourceError } = await admin.from("rate_cards").select("id,object_path,updated_at").eq("client_id", clientId).eq("account_code", accountCode).maybeSingle();
+  if (sourceError || (previous && (!previous.id || !previous.object_path || !previous.updated_at))) return NextResponse.json({ error: "Could not verify the current source. Reload and preview again; no rates were changed." }, { status: 503 });
+  const sha = async (bytes: ArrayBuffer) => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)), byte => byte.toString(16).padStart(2,"0")).join("");
+  const sourceRevision = previous ? await sha(new TextEncoder().encode(JSON.stringify([previous.id,previous.object_path,previous.updated_at])).buffer as ArrayBuffer) : null;
+  const fileHash = await sha(await file.arrayBuffer());
+  const reviewFingerprint = await sha(new TextEncoder().encode(JSON.stringify([clientId,accountCode,file.name,file.type,file.size,fileHash,sourceRevision])).buffer as ArrayBuffer);
   if (form.get("validateOnly") === "true") {
-    return NextResponse.json({ preview: { filename: file.name, accountCode, laneCount: matrix.length, zeroLanes, rows: matrix, sourceReview: normalized.sourceReview } });
+    return NextResponse.json({ preview: { clientId, filename: file.name, accountCode, fileHash, sourceRevision, reviewFingerprint, laneCount: matrix.length, zeroLanes, rows: matrix, sourceReview: normalized.sourceReview } });
   }
   if (zeroLanes.length) return NextResponse.json({ error: "Zero-rate lanes are not billable rates and cannot be saved: " + zeroLanes.slice(0, 6).join(", ") + (zeroLanes.length > 6 ? " and others." : ".") }, { status: 400 });
-  const { data: previous } = await admin.from("rate_cards").select("id,object_path").eq("client_id", clientId).eq("account_code", accountCode).maybeSingle();
+  const reviewedHash=form.get("reviewedFileHash"), reviewedRevision=form.get("reviewedSourceRevision");
+  if (reviewedHash !== fileHash || reviewedRevision !== (sourceRevision ?? "none") || form.get("reviewedFingerprint") !== reviewFingerprint) return NextResponse.json({ error: "The file or existing source changed since review. Preview this exact client and courier again before saving; no rates were changed." }, { status: 409 });
   const extension = file.type === "application/pdf" ? "pdf" : file.type === "text/csv" || file.type === "application/vnd.ms-excel" ? "csv" : "xlsx";
   const objectPath = `${clientId}/${crypto.randomUUID()}.${extension}`;
   const upload = await admin.storage.from("rate-cards").upload(objectPath, file, { contentType: file.type, upsert: false });
   if (upload.error) return NextResponse.json({ error: "Unable to upload rate card." }, { status: 500 });
-  const { data: saved, error } = await admin.from("rate_cards").upsert({ client_id: clientId, account_code: accountCode, object_path: objectPath, original_filename: file.name, mime_type: file.type, byte_size: file.size, normalized_matrix_json: normalized.rows, normalization_status: normalized.status, uploaded_by: actor.userId, updated_at: new Date().toISOString() }, { onConflict: "client_id,account_code" }).select("id,client_id,account_code,original_filename,mime_type,byte_size,normalized_matrix_json,normalization_status,updated_at").single();
-  if (error) { await admin.storage.from("rate-cards").remove([objectPath]); return NextResponse.json({ error: "Unable to save rate-card metadata." }, { status: 500 }); }
+  const payload = { client_id: clientId, account_code: accountCode, object_path: objectPath, original_filename: file.name, mime_type: file.type, byte_size: file.size, normalized_matrix_json: normalized.rows, normalization_status: normalized.status, uploaded_by: actor.userId, updated_at: new Date().toISOString() };
+  const selection = "id,client_id,account_code,original_filename,mime_type,byte_size,normalized_matrix_json,normalization_status,updated_at";
+  const { data: saved, error } = previous
+    ? await admin.from("rate_cards").update(payload).eq("id",previous.id).eq("client_id",clientId).eq("account_code",accountCode).eq("updated_at",previous.updated_at).eq("object_path",previous.object_path).select(selection).maybeSingle()
+    : await admin.from("rate_cards").insert(payload).select(selection).single();
+  if ((!error && !saved) || (!previous && error?.code === "23505")) {
+    // Definitive no-write: only this attempt's newly staged object can be removed.
+    await admin.storage.from("rate-cards").remove([objectPath]);
+    return NextResponse.json({ error: "Another source was saved while you were reviewing. The newer source was preserved. Preview again before replacing it." }, { status: 409 });
+  }
+  if (error || !saved) {
+    // An unconfirmed write might have committed; deleting its object could break
+    // the row that now references it. Preserve the staged object for reconciliation.
+    return NextResponse.json({ error: "Source metadata save could not be confirmed. Reload the saved list before retrying; the uploaded object was preserved." }, { status: 503 });
+  }
   // Preserve the previous object because published pricing versions may reference it for audit history.
   await admin.from("admin_audit_events").insert({ actor_user_id: actor.userId, action: previous ? "Replaced rate card" : "Uploaded rate card", entity_type: "Client", entity_id: clientId, before_state: previous ? { objectPath: previous.object_path, accountCode } : null, after_state: { objectPath, filename: file.name, accountCode } });
   return NextResponse.json({ rateCard: saved }, { status: previous ? 200 : 201 });

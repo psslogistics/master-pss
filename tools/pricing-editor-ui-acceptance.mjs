@@ -120,7 +120,8 @@ globalThis.fetch=async(url,init)=>{
  if(url!=="/api/admin/rate-cards")throw Error("Unexpected rate card request");
  if(init?.method==="POST"){
    const request=init.body;assert.equal(request.get("clientId"),"b");assert.equal(request.get("accountCode"),"fixture exact");
-   if(request.get("validateOnly")==="true")return Response.json({preview:{filename:"fixture.csv",accountCode:previewAccount,laneCount:256,zeroLanes:[],rows:correctRates}});
+   if(request.get("validateOnly")==="true")return Response.json({preview:{clientId:"b",fileHash:"a".repeat(64),reviewFingerprint:"c".repeat(64),sourceRevision:"b".repeat(64),filename:"fixture.csv",accountCode:previewAccount,laneCount:256,zeroLanes:[],rows:correctRates}});
+   assert.equal(request.get("reviewedFileHash"),"a".repeat(64));assert.equal(request.get("reviewedSourceRevision"),"b".repeat(64));assert.equal(request.get("reviewedFingerprint"),"c".repeat(64));
    return Response.json({rateCard:{id:"fixture-save",client_id:"b",account_code:"FIXTURE EXACT",original_filename:"fixture.csv",normalization_status:"normalized",normalized_matrix_json:savedRates}});
  }
  return Response.json({rateCards:[]});
@@ -138,8 +139,9 @@ previewAccount="FIXTURE EXACT";
 await action(()=>button("Preview rates").click());
 assert.equal(button("Save source card").disabled,false);
 await action(()=>button("Save source card").click());
-assert.match(text(),/source save was not confirmed/);assert.equal(button("Save source card").disabled,false);assert.match(text(),/fixture\.csv/);
+assert.match(text(),/source save was not confirmed/);assert.equal(button("Save source card").disabled,true);assert.match(text(),/fixture\.csv/);
 savedRates=correctRates;
+await action(()=>button("Preview rates").click());assert.equal(button("Save source card").disabled,false);
 await action(()=>button("Save source card").click());
 assert.match(text(),/Source card saved for pricing review/);assert.equal(button("Save source card").disabled,true);
 await action(()=>uploadRoot.unmount());

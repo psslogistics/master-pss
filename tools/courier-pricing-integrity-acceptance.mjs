@@ -1,0 +1,58 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import {createRequire} from "node:module";
+import ts from "typescript";
+import * as pricing from "../lib/pricing-editor.ts";
+const require=createRequire(import.meta.url), React=require("react");
+const {JSDOM}=await import(process.env.PSS_TEST_DOM_MODULE || "jsdom");
+const dom=new JSDOM('<div id="root"></div>',{url:"http://isolated.test/pricing"});
+Object.assign(globalThis,{window:dom.window,document:dom.window.document,HTMLElement:dom.window.HTMLElement,Event:dom.window.Event,IS_REACT_ACT_ENVIRONMENT:true});
+Object.defineProperty(globalThis,"navigator",{value:dom.window.navigator,configurable:true});
+const root=require("react-dom/client").createRoot(document.getElementById("root"));
+const required=["docket","fuel","minimum_freight","fm","oda","fov","rov","owner_risk","carrier_risk","rto","green_tax","cod_fee","appointment_delivery","csd_army_mall"];
+const rules=required.map(code=>({code,label:code,calculation_type:"fixed",basis:"freight",value:5,enabled:1}));
+let mutations=[];let delayed=null;let malformed=false;
+const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return {promise,resolve};};
+const validComparison={data:{token:"token-1",cases:[{name:"normal",before:{total:1,lines:[{code:"freight",amount:1}]},after:{total:2,lines:[{code:"freight",amount:2}]}}]}};
+const api=async(path,init)=>{
+ if(path.endsWith("/version"))return {data:{version:{id:"version",client_id:"client",status:"active",gst_percent:18,minimum_weight_kg:20},courier_charge_overrides:{"EXACT":{"charge_rules":rules,gst_percent:18,minimum_weight_kg:20,volumetric_divisor:4500}},default_client_charge_rules:rules}};
+ if(path.endsWith("/client-charges")){const body=JSON.parse(init.body);mutations.push(body);if(delayed)return delayed.promise;return malformed?{data:{token:"bad",cases:[{name:"bad",before:{total:1,lines:[{code:"freight",amount:"1"}]},after:{total:2,lines:[]}}]}}:validComparison;}
+ throw Error("Unexpected synthetic request "+path);
+};
+let source={id:"source",account_code:"EXACT",updated_at:"2026-12-24T01:00:00Z",original_filename:"first.csv",normalization_status:"normalized"};
+let review={terms:[{key:"minimum_weight",sheet:"Fixture",cells:[],extracted:{unit:"kg",amount:33,amountCell:"B3"}},{key:"minimum_weight",sheet:"Fixture",cells:[],extracted:{unit:"percent",amount:33,amountCell:"B4"}}],missing:["minimum_weight"],warnings:["Conflicting units"]};
+globalThis.fetch=async()=>Response.json({review,updated_at:source.updated_at});
+const code=await fs.readFile(new URL("../components/admin/client-charge-settings.tsx",import.meta.url),"utf8");
+const compiled=ts.transpileModule(code,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
+const module={exports:{}};new Function("require","module","exports",compiled)(s=>s==="@/lib/pss-api"?{pssApi:api}:s==="@/lib/pricing-editor"?pricing:s==="./source-charge-evidence"?{SourceChargeEvidence:()=>React.createElement("span",{},"Source evidence")}:require(s),module,module.exports);
+const Page=module.exports.ClientChargeSettings;
+const render=()=>root.render(React.createElement(Page,{clientId:"client",versionId:"version",hasDraft:false,sourceCards:[source],history:[],onSaved:()=>{}}));
+const flush=()=>new Promise(r=>setTimeout(r,0));const act=async(fn)=>React.act(async()=>{await fn();await flush();await flush();});
+const button=label=>[...document.querySelectorAll("button")].find(el=>el.textContent.trim()===label);
+const checkbox=label=>[...document.querySelectorAll("label")].find(el=>el.textContent.includes(label))?.querySelector('input[type="checkbox"]');
+const change=(el,v)=>{el.value=v;el.dispatchEvent(new Event("change",{bubbles:true}));};
+await act(render);await act(()=>change(document.querySelector("select"),"EXACT"));
+await act(()=>checkbox("Publish the lanes from").click());await act(()=>button("Open workbook charge evidence").click());
+await act(()=>button("Use unambiguous weight and divisor as draft inputs").click());
+const weight=[...document.querySelectorAll("label")].find(el=>el.textContent.startsWith("Minimum chargeable kg")).querySelector("input");
+assert.equal(weight.value,"20","ambiguous workbook weight must not be copied even when one extracted unit looks like kg");
+await act(()=>checkbox("I reviewed the source").click());assert.equal(button("Compare active vs. draft quotes").disabled,false);
+source={...source,updated_at:"2026-12-24T02:00:00Z",original_filename:"second.csv"};await act(render);
+assert.equal(button("Compare active vs. draft quotes").disabled,true,"replacement upload requires fresh source review before preview or publish");
+assert.equal(checkbox("I reviewed the source"),undefined,"stale source review cannot be displayed under new filename");
+assert.equal(mutations.length,0);
+// An old comparison response arriving after source replacement must not populate
+// the new source's UI or permit publication; then reject malformed amount lines.
+review={terms:[{key:"minimum_weight",sheet:"Fixture",cells:[],extracted:{unit:"kg",amount:20,amountCell:"B3"}}],missing:[],warnings:[]};
+await act(()=>button("Open workbook charge evidence").click());await act(()=>checkbox("I reviewed the source").click());
+delayed=deferred();await act(()=>button("Compare active vs. draft quotes").click());
+assert.equal(mutations.length,1);assert.equal(mutations[0].source_rate_card.updated_at,source.updated_at);
+source={...source,updated_at:"2026-12-24T03:00:00Z",original_filename:"third.csv"};await act(render);
+await act(()=>delayed.resolve(validComparison));delayed=null;
+assert(!document.body.textContent.includes("normal: ₹1.00"));assert.equal(button("Publish reviewed lanes and charges").disabled,true);
+await act(()=>button("Open workbook charge evidence").click());await act(()=>checkbox("I reviewed the source").click());
+malformed=true;await act(()=>button("Compare active vs. draft quotes").click());
+assert.match(document.body.textContent,/comparison service did not return verified cases/i);assert.equal(button("Publish reviewed lanes and charges").disabled,true);
+assert(mutations.every(call=>call.preview_only===true));
+await act(()=>root.unmount());
+console.log("Actual courier pricing editor: ambiguous source scalar rejected, replacement invalidates stale review and late comparison; malformed comparison fails closed.");

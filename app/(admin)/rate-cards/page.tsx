@@ -10,7 +10,7 @@ import { SourceChargeEvidence, type SourceReview } from "@/components/admin/sour
 
 type AccountCode = string;
 type RateCard = { id: string; client_id: string; account_code: AccountCode; original_filename: string; byte_size: number; updated_at: string; normalization_status?: "normalized" | "manual_review" | "failed"; client_accounts?: { legal_name?: string; client_code?: string } | { legal_name?: string; client_code?: string }[] };
-type RateCardPreview = { filename: string; accountCode: string; laneCount: number; zeroLanes: string[]; sourceReview?: SourceReview; rows: Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> };
+type RateCardPreview = { clientId: string; fileHash: string; reviewFingerprint: string; sourceRevision: string | null; filename: string; accountCode: string; laneCount: number; zeroLanes: string[]; sourceReview?: SourceReview; rows: Array<{ origin_zone: string; destination_zone: string; rate_per_kg: number }> };
 type ProviderAccount = { id: string; provider: string; account_name: string; status?: string; enabled?: boolean; policy_exists?: boolean; explicitly_configured?: boolean };
 
 export default function RateCardsPage() {
@@ -54,20 +54,22 @@ export default function RateCardsPage() {
     try {
       const form = new FormData(); form.set("clientId", clientId); form.set("accountCode", accountCode); form.set("file", file);
       if (validateOnly) form.set("validateOnly", "true");
+      else if (preview) { form.set("reviewedFileHash",preview.fileHash); form.set("reviewedSourceRevision",preview.sourceRevision ?? "none"); form.set("reviewedFingerprint",preview.reviewFingerprint); }
       const response = await fetch("/api/admin/rate-cards", { method: "POST", body: form });
       const result = await response.json() as { preview?: RateCardPreview; rateCard?: RateCard & {normalized_matrix_json?: MatrixRow[]}; error?: string };
-      if (!response.ok) { setNotice(result.error ?? "Unable to process rate card."); return; }
+      if (!response.ok) { setNotice(result.error ?? "Unable to process rate card."); if (!validateOnly) { setPreview(null); await load(); } return; }
       if (validateOnly) {
-        if (!result.preview || result.preview.accountCode!==canonicalRateAccount(accountCode) || result.preview.filename!==file.name || !matrixIsValid(result.preview.rows) || result.preview.laneCount!==result.preview.rows.length || !Array.isArray(result.preview.zeroLanes) || result.preview.zeroLanes.length!==result.preview.rows.filter(row=>row.rate_per_kg===0).length) { setNotice("No verified matrix preview was returned for this exact file and account."); return; }
+        if (!result.preview || result.preview.clientId!==clientId || !/^[a-f0-9]{64}$/.test(result.preview.fileHash) || !/^[a-f0-9]{64}$/.test(result.preview.reviewFingerprint) || !(result.preview.sourceRevision===null || (typeof result.preview.sourceRevision==="string" && /^[a-f0-9]{64}$/.test(result.preview.sourceRevision))) || result.preview.accountCode!==canonicalRateAccount(accountCode) || result.preview.filename!==file.name || !matrixIsValid(result.preview.rows) || result.preview.laneCount!==result.preview.rows.length || !Array.isArray(result.preview.zeroLanes) || result.preview.zeroLanes.length!==result.preview.rows.filter(row=>row.rate_per_kg===0).length) { setNotice("No verified matrix preview was returned for this exact file and account."); return; }
         setPreview(result.preview);
         return;
       }
-      if (!result.rateCard?.id || result.rateCard.client_id!==clientId || result.rateCard.account_code!==canonicalRateAccount(accountCode) || result.rateCard.original_filename!==file.name || result.rateCard.normalization_status!=="normalized" || !preview || !Array.isArray(result.rateCard.normalized_matrix_json) || !sameRates(preview.rows,result.rateCard.normalized_matrix_json)) { setNotice("The source save was not confirmed against the reviewed client, courier and rates. Verify the saved list before retrying."); await load(); return; }
+      if (!result.rateCard?.id || result.rateCard.client_id!==clientId || result.rateCard.account_code!==canonicalRateAccount(accountCode) || result.rateCard.original_filename!==file.name || result.rateCard.normalization_status!=="normalized" || !preview || !Array.isArray(result.rateCard.normalized_matrix_json) || !sameRates(preview.rows,result.rateCard.normalized_matrix_json)) { setNotice("The source save was not confirmed against the reviewed client, courier and rates. Verify the saved list and preview again before retrying."); setPreview(null); await load(); return; }
       setFile(null); setPreview(null); if (fileInputRef.current) fileInputRef.current.value = "";
       setNotice("Source card saved for pricing review. Saving does not publish a pricing version.");
       await load();
     } catch {
-      setNotice("Unable to process the rate card. Recheck the saved list before retrying.");
+      if (!validateOnly) setPreview(null);
+      setNotice("Unable to process the rate card. Recheck the saved list and preview again before retrying.");
     } finally { uploadInProgress.current = false; setSaving(false); }
   };
 

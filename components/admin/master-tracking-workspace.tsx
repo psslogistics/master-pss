@@ -131,7 +131,7 @@ export default function MasterTrackingWorkspace({ rows, clients, loading, error,
       const detail=await pssApi<{data?:Record<string,unknown>}>(`/v1/shipments/${encodeURIComponent(id)}`,{cache:"no-store"});
       if(detail.data?.id!==id)throw Error("Matching refreshed detail was not returned.");
       setFresh({id,raw:detail.data,events:tracking.data});
-      const failed=["invalid_request","error","failed","pending","unavailable"].includes(String(tracking.provider_status??"").toLowerCase());
+      const failed=String(tracking.provider_status??"").toLowerCase()!=="accepted";
       setNotice(failed?"Latest stored tracking is shown; courier refresh was not confirmed.":"Tracking record and available courier events refreshed.");
       onRefresh();
     }catch(e){setNotice(e instanceof Error?e.message:"Unable to refresh tracking.");}

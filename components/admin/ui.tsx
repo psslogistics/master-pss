@@ -37,7 +37,7 @@ export function Field({ label, children, hint }: { label: string; children: Reac
   return <label className="block"><span className="mb-1.5 block text-xs font-semibold text-foreground">{label}</span>{children}{hint && <span className="mt-1.5 block text-[11px] text-muted-foreground">{hint}</span>}</label>;
 }
 
-export const inputClass = "h-10 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground/70 focus:border-primary focus:ring-4 focus:ring-primary/10";
+export const inputClass = "h-10 w-full rounded-lg border border-input bg-background px-3 text-sm text-foreground shadow-xs outline-none transition placeholder:text-muted-foreground focus:border-primary focus:ring-4 focus:ring-primary/10";
 
 export function SegmentedPicker({ value, options, onChange, label }: { value: string; options: { value: string; label: string }[]; onChange(value: string): void; label: string }) {
   return <div role="radiogroup" aria-label={label} className="grid gap-2 sm:grid-cols-2">{options.map((option) => <button type="button" role="radio" aria-checked={value === option.value} key={option.value} onClick={() => onChange(option.value)} className={cn("rounded-lg border px-3 py-2.5 text-left text-xs transition", value === option.value ? "border-primary bg-primary/5 font-semibold text-primary ring-4 ring-primary/10" : "border-border text-muted-foreground hover:border-primary/50 hover:bg-accent")}>{option.label}</button>)}</div>;

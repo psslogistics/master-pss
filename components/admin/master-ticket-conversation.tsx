@@ -88,16 +88,16 @@ export default function MasterTicketConversation({ticketId, description, attempt
   const thread = getTicketThreadView(description, messages, conversation?.hasMore !== false);
   return <section className="space-y-2 rounded-xl border border-border bg-muted/20 p-3" aria-label="Ticket conversation">
     <p className="text-xs font-semibold">Request &amp; conversation</p>
-    {thread.initialRequest && <div className="rounded-lg border border-border bg-background p-2 text-[11px] leading-5">
-      <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Initial request</p><p className="mt-1 whitespace-pre-wrap">{thread.initialRequest}</p>
+    {thread.initialRequest && <div className="rounded-lg border border-border bg-background p-2 text-xs leading-5">
+      <p className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">Initial request</p><p className="mt-1 whitespace-pre-wrap">{thread.initialRequest}</p>
     </div>}
     <button type="button" disabled={loading||sending} onClick={()=>void read(null)} className="rounded border px-2 py-1 text-xs disabled:opacity-50">Refresh newest messages</button>
-    {loading && <p role="status" className="text-[11px] text-muted-foreground">Checking replies…</p>}
-    {error && <p role="alert" className="text-[11px] text-destructive">{error}</p>}
-    {notice && <p role="status" className="text-[11px]">{notice}</p>}
-    {conversation && <><p className="text-[11px] text-muted-foreground">Showing {conversation.messages.length} of {conversation.total} recorded messages (newest first, displayed oldest to newest).</p>
+    {loading && <p role="status" className="text-xs text-muted-foreground">Checking replies…</p>}
+    {error && <p role="alert" className="text-xs text-destructive">{error}</p>}
+    {notice && <p role="status" className="text-xs">{notice}</p>}
+    {conversation && <><p className="text-xs text-muted-foreground">Showing {conversation.messages.length} of {conversation.total} recorded messages (newest first, displayed oldest to newest).</p>
       {conversation.hasMore && <button type="button" disabled={loading||sending} onClick={()=>void read(conversation)} className="rounded border px-2 py-1 text-xs">Load older messages</button>}
-      {thread.replies.length ? <div className="max-h-44 space-y-2 overflow-y-auto rounded-lg border border-border bg-background p-2">{thread.replies.map(message=><div key={message.id} className="rounded-lg bg-muted/50 p-2 text-[11px] leading-5"><p className="text-[10px] text-muted-foreground">{message.author_user_id??"Support"} · {message.created_at ? new Date(message.created_at).toLocaleString() : "Recently"}</p><p className="mt-1 whitespace-pre-wrap">{message.message}</p></div>)}</div> : <p className="text-[11px] text-muted-foreground">No replies recorded yet.</p>}
+      {thread.replies.length ? <div className="max-h-44 space-y-2 overflow-y-auto rounded-lg border border-border bg-background p-2">{thread.replies.map(message=><div key={message.id} className="rounded-lg bg-muted/50 p-2 text-xs leading-5"><p className="text-xs text-muted-foreground">{message.author_user_id??"Support"} · {message.created_at ? new Date(message.created_at).toLocaleString() : "Recently"}</p><p className="mt-1 whitespace-pre-wrap">{message.message}</p></div>)}</div> : <p className="text-xs text-muted-foreground">No replies recorded yet.</p>}
     </>}
     {pending && <p className="text-xs text-amber-700">An identical reply has an unconfirmed outcome. Do not enter another message until it is acknowledged.</p>}
     <textarea value={reply} disabled={pending||sending||!actor} onChange={event=>setReply(event.target.value)} rows={4} className={cn(inputClass,"h-auto py-2")} placeholder="Write a production support reply" />

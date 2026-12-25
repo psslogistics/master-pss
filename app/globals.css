@@ -90,10 +90,10 @@
   --secondary: oklch(0.9707 0.0027 286.3504);
   --secondary-foreground: oklch(0.2316 0.0038 286.0989);
   --muted: oklch(0.9707 0.0027 286.3504);
-  --muted-foreground: oklch(0.6217 0.0074 286.1818);
+  --muted-foreground: #62626b;
   --accent: oklch(0.9707 0.0027 286.3504);
   --accent-foreground: oklch(0.2316 0.0038 286.0989);
-  --destructive: oklch(0.6542 0.2321 28.6592);
+  --destructive: #b42318;
   --border: oklch(0.8652 0.0068 286.2561);
   --input: oklch(0.8652 0.0068 286.2561);
   --ring: oklch(0.5629 0.1933 256.1557);
@@ -142,14 +142,14 @@
   --popover: oklch(0.2273 0.0038 286.0916);
   --popover-foreground: oklch(0.9707 0.0027 286.3504);
   --primary: oklch(0.6243 0.2056 255.4861);
-  --primary-foreground: oklch(1.0000 0 0);
+  --primary-foreground: #07192b;
   --secondary: oklch(0.2939 0.0036 286.1773);
   --secondary-foreground: oklch(0.9707 0.0027 286.3504);
   --muted: oklch(0.2939 0.0036 286.1773);
-  --muted-foreground: oklch(0.6483 0.0073 286.1930);
+  --muted-foreground: #b6b6c0;
   --accent: oklch(0.2939 0.0036 286.1773);
   --accent-foreground: oklch(0.9707 0.0027 286.3504);
-  --destructive: oklch(0.6633 0.2236 28.2919);
+  --destructive: #fda29b;
   --border: oklch(0.3414 0.0034 286.2157);
   --input: oklch(0.3414 0.0034 286.2157);
   --ring: oklch(0.6243 0.2056 255.4861);
@@ -161,12 +161,12 @@
   --sidebar: oklch(0.2006 0.0020 286.2209);
   --sidebar-foreground: oklch(0.9707 0.0027 286.3504);
   --sidebar-primary: oklch(0.6243 0.2056 255.4861);
-  --sidebar-primary-foreground: oklch(1.0000 0 0);
+  --sidebar-primary-foreground: #07192b;
   --sidebar-accent: oklch(0.2939 0.0036 286.1773);
   --sidebar-accent-foreground: oklch(0.9707 0.0027 286.3504);
   --sidebar-border: oklch(0.3414 0.0034 286.2157);
   --sidebar-ring: oklch(0.6243 0.2056 255.4861);
-  --destructive-foreground: oklch(1.0000 0 0);
+  --destructive-foreground: #211b1b;
   --radius: 1rem;
   --font-sans: 'SF Pro Display', 'Inter', -apple-system, sans-serif;
   --font-serif: 'New York', Georgia, serif;
@@ -199,6 +199,15 @@
   }
   html {
     @apply font-sans;
+  }
+  input::placeholder, textarea::placeholder {
+    color: var(--muted-foreground);
+    opacity: 1;
+  }
+  /* Authentication retains its consistent light form on the navy hero in either preference. */
+  .auth-shell input::placeholder, .auth-shell textarea::placeholder {
+    color: #53657b;
+    opacity: 1;
   }
 }
 

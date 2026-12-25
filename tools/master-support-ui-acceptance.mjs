@@ -22,7 +22,7 @@ const clients=[{id:"client-a",name:"Client A"},{id:"client-b",name:"Client B"}],
 const records=[{id:"ticket-a",client_id:"client-a",title:"Ticket Alpha",description:"Original A",status:"open",assigned_to_user_id:"emp-a",priority:"normal",created_at:"2026-12-24T09:00:00Z"},{id:"ticket-b",client_id:"client-b",title:"Ticket Beta",description:"Original B",status:"open",assigned_to_user_id:"emp-b",priority:"normal",created_at:"2026-12-24T09:00:00Z"}];
 const messagesA=Array.from({length:501},(_,i)=>({id:"a-"+(501-i),ticket_id:"ticket-a",message:"Synthetic A reply "+(501-i),author_user_id:"actor-a",created_at:"2026-12-24T10:00:00Z"}));
 const messagesB=[{id:"b-1",ticket_id:"ticket-b",message:"Synthetic B latest",author_user_id:"actor-a",created_at:"2026-12-24T10:00:00Z"}];
-let posts=[],getCalls=[],failure=true,actor="actor-a",malformedB=false;
+let posts=[],getCalls=[],failure=true,actor="actor-a",malformedB=false,actorReads=0;
 let pauseB;
 function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve}}
 function messagePage(rows,offset){const data=rows.slice(offset,offset+100);return {ok:true,data,pagination:{limit:100,offset,total:rows.length,next_offset:offset+data.length,has_more:offset+data.length<rows.length}}}
@@ -50,18 +50,18 @@ const mocks={
  "@/lib/utils":{cn},"@/lib/admin-domain":{isExplicitTestEmployee:()=>false},
  "@/components/admin/admin-provider":{useAdmin:()=>({clients,employees})},
  "@/components/admin/ui":ui,"@/components/ui/dropdown":{default:({label,value,onChange,options})=>h("select",{"aria-label":label,value,onChange:e=>onChange(e.target.value)},h("option",{value:""},"All"),...options.map(v=>h("option",{key:v,value:v},v)))},
- "@/lib/pss-api":{pssApi,getPssActor:async()=>actor},
+ "@/lib/pss-api":{pssApi,getPssActor:async()=>{actorReads++;return actor}},
  "next/link":{default:({children,...props})=>h("a",props,children)},
  "next/navigation":{useRouter:()=>({push(){},replace(){}}),useSearchParams:()=>fakeSearch},
 };
 function compile(source) {
  const compiled=ts.transpileModule(source,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
- const module={exports:{}};
+ const compiledModule={exports:{}};
  new Function("require","module","exports",compiled)(specifier=>{
    if(specifier in mocks)return mocks[specifier];
    if(specifier.startsWith("@/components/admin/"))return {default:()=>null};
    return require(specifier);
- },module,module.exports);return module.exports;
+ },compiledModule,compiledModule.exports);return compiledModule.exports;
 }
 const conversation=compile(await fs.readFile(new URL("../components/admin/master-ticket-conversation.tsx",import.meta.url),"utf8"));
 mocks["@/components/admin/master-ticket-conversation"]=conversation;
@@ -126,3 +126,28 @@ assert.equal(posts.length,2,"Changed authenticated actor never transmits previou
 assert.match(body(),/account changed/);
 await action(()=>root.unmount());
 console.log("Real Master support entrypoint passed: newest 501st reply, older page, ticket switching during reads, scoped drafts, same-key uncertain replay, explicit hidden selection, malformed scope and actor change.");
+
+// The real conversation under StrictMode must cancel a never-started setup,
+// run exactly one auth lookup, and ignore an old ticket's deferred reply.
+actor="actor-a";
+const strictRoot=createRoot(document.getElementById("root"));
+const attemptStore=new tickets.TicketReplyAttempts();
+const view=id=>h(React.StrictMode,null,h(conversation.default,{key:id,ticketId:id,description:"Synthetic request",attempts:attemptStore}));
+const beforeReads=actorReads;
+const beforeGets=getCalls.length;
+await action(()=>strictRoot.render(view("ticket-a")));
+assert.equal(actorReads-beforeReads,1,"StrictMode setup/cleanup/setup must start one auth lookup");
+assert.equal(getCalls.slice(beforeGets).filter(x=>x.path.includes("/ticket-a/messages")).length,1);
+assert.match(body(),/Synthetic A reply 501/);
+pauseB=deferred();
+await action(()=>strictRoot.render(view("ticket-b")));
+assert.doesNotMatch(body(),/Synthetic A reply 501/);
+assert.equal(findButton("Send reply").disabled,true);
+await action(()=>strictRoot.render(view("ticket-a")));
+assert.match(body(),/Synthetic A reply 501/);
+pauseB.resolve(messagePage(messagesB,0));await action(()=>{});pauseB=null;
+assert.doesNotMatch(body(),/Synthetic B latest/);
+assert.match(body(),/Synthetic A reply 501/);
+assert.equal(posts.length,2,"Lifecycle reads must never transmit a write");
+await action(()=>strictRoot.unmount());
+console.log("PASS StrictMode mount cancellation, single lookup, stale ticket resolution and no mutations");

@@ -54,11 +54,19 @@ export default function MasterTicketConversation({ticketId, description, attempt
     }
   }, [attempts, endpoint, ticketId]);
 
+  // A mount owns its deferred read. Strict Mode's setup/cleanup/setup cycle
+  // must not start a duplicate auth lookup or allow an old read to update UI.
+  const invalidateReads = useCallback(() => {
+    live.current = false;
+    requestSeq.current++;
+    readLock.current = false;
+  }, []);
   useEffect(() => {
     live.current = true;
-    void read(null);
-    return () => { live.current = false; requestSeq.current++; readLock.current = false; };
-  }, [read]);
+    let cancelled = false;
+    queueMicrotask(() => { if (!cancelled && live.current) void read(null); });
+    return () => { cancelled = true; invalidateReads(); };
+  }, [read, invalidateReads]);
 
   async function sendReply() {
     if (!actor || !reply.trim() || !conversation || readLock.current || sendLock.current) return;

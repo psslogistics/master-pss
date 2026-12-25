@@ -11,7 +11,9 @@ import {
   SidebarGroupLabel, SidebarHeader, SidebarInset, SidebarMenu, SidebarMenuButton,
   SidebarMenuItem, SidebarProvider, SidebarTrigger, useSidebar,
 } from "@/components/ui/sidebar";
-import ConfirmationToast, { type ConfirmationToastTone } from "@/components/ui/confirmationToast";
+import ConfirmationToast from "@/components/ui/confirmationToast";
+import { useAdminToasts } from "@/hooks/use-admin-toasts";
+import { usePanelTheme } from "@/hooks/use-panel-theme";
 import { PssIcon } from "@/components/ui/icon";
 import { BrandLogo } from "@/components/ui/brand-logo";
 import { createClient } from "@/lib/supabase/client";
@@ -170,9 +172,8 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
   const [noticeOpen, setNoticeOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [theme, setTheme] = useState<"light" | "dark">("light");
-  const [themeReady, setThemeReady] = useState(false);
-  const [toast, setToast] = useState<{ message: string; tone: ConfirmationToastTone } | null>(null);
+  const { theme, themeReady, toggleTheme } = usePanelTheme();
+  const { toast, queuedCount, dismissToast } = useAdminToasts();
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [expandedGroupsReady, setExpandedGroupsReady] = useState(false);
   const [favoriteRoutes, setFavoriteRoutes] = useState<string[]>([]);
@@ -216,7 +217,7 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
 
   useEffect(() => {
     if (!expandedGroupsReady) return;
-    localStorage.setItem("pss-admin-sidebar-groups", JSON.stringify(expandedGroups));
+    try { localStorage.setItem("pss-admin-sidebar-groups", JSON.stringify(expandedGroups)); } catch { /* Sidebar remains usable with blocked storage. */ }
   }, [expandedGroups, expandedGroupsReady]);
 
   const setAllGroupsExpanded = (expanded: boolean) => {
@@ -235,13 +236,6 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
       .slice(0, 5);
   }, [currentRouteHref, favoriteRoutes, permittedRoutes, quickAccessReady, recentRoutes]);
 
-  useEffect(() => {
-    const saved = localStorage.getItem("pss-theme");
-    const next = saved === "dark" || saved === "light" ? saved : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    document.documentElement.classList.toggle("dark", next === "dark");
-    const timer = window.setTimeout(() => { setTheme(next); setThemeReady(true); }, 0);
-    return () => window.clearTimeout(timer);
-  }, []);
 
   useEffect(() => {
     const close = (event: PointerEvent) => {
@@ -264,23 +258,6 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
   useEffect(() => { if (!searchOpen) return; const timer = window.setTimeout(() => searchRef.current?.focus(), 50); return () => window.clearTimeout(timer); }, [searchOpen]);
 
 
-  useEffect(() => {
-    const notify = (event: Event) => {
-      const detail = (event as CustomEvent<{ message: string; tone?: ConfirmationToastTone }>).detail;
-      setToast({ message: detail.message, tone: detail.tone ?? "success" });
-    };
-    window.addEventListener("pss-admin-toast", notify);
-    return () => window.removeEventListener("pss-admin-toast", notify);
-  }, []);
-
-  const toggleTheme = () => {
-    const next = theme === "dark" ? "light" : "dark";
-    setTheme(next);
-    document.documentElement.classList.add("theme-transition");
-    document.documentElement.classList.toggle("dark", next === "dark");
-    localStorage.setItem("pss-theme", next);
-    window.setTimeout(() => document.documentElement.classList.remove("theme-transition"), 450);
-  };
 
   const searchTargets = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -346,7 +323,7 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
     </SidebarInset>
 
     {searchOpen && <div className="fixed inset-0 z-50 flex items-start justify-center pt-[20vh]" onPointerDown={(event) => { if (event.target === event.currentTarget) { setSearchOpen(false); setSearchQuery(""); } }}><div className="absolute inset-0 bg-background/60 backdrop-blur-sm" /><div className="relative mx-4 w-full max-w-lg rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"><div className="flex h-12 items-center gap-3 border-b border-border/60 px-4"><Search className="size-[18px] shrink-0 opacity-40" /><input ref={searchRef} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search employees, clients, shipment LR / LRN..." className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/60" /><kbd className="text-[10px] text-muted-foreground">ESC</kbd></div><div className="max-h-72 overflow-y-auto p-2">{shipmentSearchError && searchQuery.trim().length >= 2 && <p role="status" className="mb-1 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">{shipmentSearchError}</p>}{shipmentSearchLoading && searchQuery.trim().length >= 2 && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">Searching production shipments…</p>}{searchTargets.length ? searchTargets.map((target) => <button key={`${target.href}-${target.label}`} onClick={() => { router.push(target.href); setSearchOpen(false); setSearchQuery(""); }} className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-accent"><Search className="size-4 text-primary" /><span><span className="block text-xs font-semibold">{target.label}</span><span className="block text-[10px] text-muted-foreground">{target.detail}</span></span></button>) : !shipmentSearchLoading && <p className="p-4 text-center text-xs text-muted-foreground">No matching employees, clients, shipment LRs, or pages.</p>}</div></div></div>}
-    {toast && <ConfirmationToast message={toast.message} tone={toast.tone} onClose={() => setToast(null)} />}
+    {toast && <ConfirmationToast key={toast.id} message={toast.message} tone={toast.tone} queuedCount={queuedCount} onClose={() => dismissToast(toast.id)} />}
   </></SuperAdminProvider>;
 }
 

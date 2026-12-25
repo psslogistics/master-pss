@@ -18,7 +18,7 @@ import { createClient } from "@/lib/supabase/client";
 import { useAdmin } from "@/components/admin/admin-provider";
 import { adminNavGroups, allAdminNavItems, findAdminModuleByPath, type AdminNavGroup, type AdminNavItem } from "@/lib/admin-navigation";
 import { can, permissions } from "@/lib/admin-domain";
-import { pssApi } from "@/lib/pss-api";
+import { useShipmentSearch } from "@/hooks/use-shipment-search";
 import { SuperAdminProvider } from "@/components/admin/super-admin-context";
 
 function readStoredSidebarGroups(): Record<string, boolean> {
@@ -178,9 +178,7 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
   const [favoriteRoutes, setFavoriteRoutes] = useState<string[]>([]);
   const [recentRoutes, setRecentRoutes] = useState<string[]>([]);
   const [quickAccessReady, setQuickAccessReady] = useState(false);
-  const [shipmentSearchResults, setShipmentSearchResults] = useState<Array<{ type: string; label: string; detail: string; href: string; keywords: string }>>([]);
-  const [shipmentSearchLoading, setShipmentSearchLoading] = useState(false);
-  const [shipmentSearchError, setShipmentSearchError] = useState<string | null>(null);
+  const { results: shipmentSearchResults, loading: shipmentSearchLoading, error: shipmentSearchError } = useShipmentSearch(searchOpen, searchQuery);
   const menuRef = useRef<HTMLDivElement>(null);
   const noticeRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
@@ -256,39 +254,15 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
 
   useEffect(() => {
     const key = (event: KeyboardEvent) => {
-      if (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); setSearchOpen((value) => !value); }
-      if (event.key === "Escape") { setSearchOpen(false); setMenuOpen(false); setNoticeOpen(false); }
+      if (event.key.toLowerCase() === "k" && (event.metaKey || event.ctrlKey)) { event.preventDefault(); setSearchQuery(""); setSearchOpen((value) => !value); }
+      if (event.key === "Escape") { setSearchOpen(false); setSearchQuery(""); setMenuOpen(false); setNoticeOpen(false); }
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, []);
 
-  useEffect(() => { if (searchOpen) window.setTimeout(() => searchRef.current?.focus(), 50); }, [searchOpen]);
+  useEffect(() => { if (!searchOpen) return; const timer = window.setTimeout(() => searchRef.current?.focus(), 50); return () => window.clearTimeout(timer); }, [searchOpen]);
 
-  useEffect(() => {
-    let active = true;
-    const term = searchQuery.trim();
-    if (term.length < 2) {
-      void Promise.resolve().then(() => { if (active) { setShipmentSearchResults([]); setShipmentSearchLoading(false); setShipmentSearchError(null); } });
-      return () => { active = false; };
-    }
-    const timer = window.setTimeout(() => {
-      if (active) { setShipmentSearchLoading(true); setShipmentSearchError(null); }
-      void pssApi<{ data?: Array<Record<string, unknown>> }>(`/v1/shipments?view=tracking&limit=12&offset=0&search=${encodeURIComponent(term)}`)
-        .then((result) => { if (!active) return; setShipmentSearchResults((result.data ?? []).map((row) => {
-          const id = String(row.id ?? "");
-          const pssReference = String(row.pss_reference ?? id).trim();
-          const lr = String(row.lr_number ?? "").trim();
-          const awb = String(row.master_awb ?? "").trim();
-          const pur = String(row.pickup_reference ?? "").trim();
-          const providerReference = lr || awb || pur || String(row.tracking_number ?? "").trim();
-          return { type: "Shipment", label: pssReference || providerReference || id, detail: `${lr ? `LRN ${lr} · ` : ""}${providerReference ? `${providerReference} · ` : ""}${String(row.origin ?? "Not provided")} → ${String(row.destination ?? "Not provided")} · ${String(row.status ?? "")}`, href: `/operations/shipments?shipment=${encodeURIComponent(id)}`, keywords: [id, pssReference, lr, awb, pur, String(row.tracking_number ?? ""), String(row.provider_reference ?? "")].join(" ") };
-        })); })
-        .catch(() => { if (active) { setShipmentSearchResults([]); setShipmentSearchError("Shipment search is temporarily unavailable. Other matching pages, clients, and employees are still shown."); } })
-        .finally(() => { if (active) setShipmentSearchLoading(false); });
-    }, 250);
-    return () => { active = false; window.clearTimeout(timer); };
-  }, [searchQuery]);
 
   useEffect(() => {
     const notify = (event: Event) => {
@@ -371,7 +345,7 @@ function AdminShellInner({ children, isSuperAdmin }: { children: React.ReactNode
       <main className="h-[calc(100svh-3.5rem)] min-h-0 min-w-0 flex-none overflow-y-auto p-4">{workspaceLoadError && <div role="alert" className="mb-4 flex items-center justify-between gap-4 rounded-xl border border-destructive/30 bg-destructive/10 px-4 py-3 text-xs text-destructive"><span>{workspaceLoadError}</span><button onClick={() => window.location.reload()} className="shrink-0 rounded-lg border border-destructive/30 px-3 py-1.5 font-semibold hover:bg-destructive/10">Retry</button></div>}{children}</main>
     </SidebarInset>
 
-    {searchOpen && <div className="fixed inset-0 z-50 flex items-start justify-center pt-[20vh]" onPointerDown={(event) => { if (event.target === event.currentTarget) setSearchOpen(false); }}><div className="absolute inset-0 bg-background/60 backdrop-blur-sm" /><div className="relative mx-4 w-full max-w-lg rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"><div className="flex h-12 items-center gap-3 border-b border-border/60 px-4"><Search className="size-[18px] shrink-0 opacity-40" /><input ref={searchRef} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search employees, clients, shipment LR / LRN..." className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/60" /><kbd className="text-[10px] text-muted-foreground">ESC</kbd></div><div className="max-h-72 overflow-y-auto p-2">{shipmentSearchError && searchQuery.trim().length >= 2 && <p role="status" className="mb-1 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">{shipmentSearchError}</p>}{shipmentSearchLoading && searchQuery.trim().length >= 2 && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">Searching production shipments…</p>}{searchTargets.length ? searchTargets.map((target) => <button key={`${target.href}-${target.label}`} onClick={() => { router.push(target.href); setSearchOpen(false); setSearchQuery(""); }} className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-accent"><Search className="size-4 text-primary" /><span><span className="block text-xs font-semibold">{target.label}</span><span className="block text-[10px] text-muted-foreground">{target.detail}</span></span></button>) : !shipmentSearchLoading && <p className="p-4 text-center text-xs text-muted-foreground">No matching employees, clients, shipment LRs, or pages.</p>}</div></div></div>}
+    {searchOpen && <div className="fixed inset-0 z-50 flex items-start justify-center pt-[20vh]" onPointerDown={(event) => { if (event.target === event.currentTarget) { setSearchOpen(false); setSearchQuery(""); } }}><div className="absolute inset-0 bg-background/60 backdrop-blur-sm" /><div className="relative mx-4 w-full max-w-lg rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl"><div className="flex h-12 items-center gap-3 border-b border-border/60 px-4"><Search className="size-[18px] shrink-0 opacity-40" /><input ref={searchRef} value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="Search employees, clients, shipment LR / LRN..." className="flex-1 bg-transparent text-sm outline-none placeholder:text-muted-foreground/60" /><kbd className="text-[10px] text-muted-foreground">ESC</kbd></div><div className="max-h-72 overflow-y-auto p-2">{shipmentSearchError && searchQuery.trim().length >= 2 && <p role="status" className="mb-1 rounded-md bg-destructive/10 px-3 py-2 text-xs text-destructive">{shipmentSearchError}</p>}{shipmentSearchLoading && searchQuery.trim().length >= 2 && <p role="status" className="px-3 py-2 text-xs text-muted-foreground">Searching production shipments…</p>}{searchTargets.length ? searchTargets.map((target) => <button key={`${target.href}-${target.label}`} onClick={() => { router.push(target.href); setSearchOpen(false); setSearchQuery(""); }} className="flex w-full items-center gap-3 rounded-lg px-3 py-2.5 text-left transition-colors hover:bg-accent"><Search className="size-4 text-primary" /><span><span className="block text-xs font-semibold">{target.label}</span><span className="block text-[10px] text-muted-foreground">{target.detail}</span></span></button>) : !shipmentSearchLoading && <p className="p-4 text-center text-xs text-muted-foreground">No matching employees, clients, shipment LRs, or pages.</p>}</div></div></div>}
     {toast && <ConfirmationToast message={toast.message} tone={toast.tone} onClose={() => setToast(null)} />}
   </></SuperAdminProvider>;
 }

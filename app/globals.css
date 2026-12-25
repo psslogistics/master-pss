@@ -323,3 +323,19 @@ tbody tr:last-child td { border-bottom: 0; }
   header > button[aria-label^="Search"] span { display: none; }
   header > button[aria-label^="Search"] { flex: 0 0 2rem; justify-content: center; padding-inline: 0.5rem; }
 }
+
+/* Respect reduced-motion preferences for dashboard transitions and attention/loading signals. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  .animate-police-siren {
+    background-color: rgb(185, 28, 28);
+    color: #fff;
+    border-color: rgba(239, 68, 68, 0.6);
+  }
+  .animate-siren-sweep { display: none; }
+}

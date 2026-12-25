@@ -57,8 +57,11 @@ export class PssApiError extends Error {
 type PssRequestInit = RequestInit & { expectedActor?: string };
 
 export async function pssApi<T>(path: string, init: PssRequestInit = {}): Promise<T> {
-  const session = await currentSession();
   const { expectedActor, ...requestInit } = init;
+  const callerSignal = requestInit.signal;
+  callerSignal?.throwIfAborted();
+  const session = await currentSession();
+  callerSignal?.throwIfAborted();
   const actor = session.user.id;
   if (expectedActor !== undefined && expectedActor !== actor) {
     invalidateReads();
@@ -69,7 +72,7 @@ export async function pssApi<T>(path: string, init: PssRequestInit = {}): Promis
   if (!base) throw new Error("PSS API is not configured.");
   const method = (requestInit.method ?? "GET").toUpperCase();
   const mutating = !["GET", "HEAD"].includes(method);
-  const cacheRead = method === "GET" && requestInit.cache !== "no-store" && !activeMutations;
+  const cacheRead = method === "GET" && requestInit.cache !== "no-store" && !requestInit.headers && !callerSignal && !activeMutations;
   const cacheKey = JSON.stringify([actor, path]);
   if (cacheRead) {
     const cached = getCache.get(cacheKey);
@@ -82,6 +85,9 @@ export async function pssApi<T>(path: string, init: PssRequestInit = {}): Promis
   const generation = cacheGeneration;
   const request = (async () => {
     const controller = new AbortController();
+    const abortFromCaller = () => controller.abort(callerSignal?.reason);
+    callerSignal?.addEventListener("abort", abortFromCaller, { once: true });
+    if (callerSignal?.aborted) abortFromCaller();
     const longMutation = mutating && ["/v1/shipments", "/v1/pickups"].includes(path);
     const timeout = window.setTimeout(() => controller.abort(), longMutation ? 90000 : 12000);
     try {
@@ -90,12 +96,14 @@ export async function pssApi<T>(path: string, init: PssRequestInit = {}): Promis
       if (requestInit.body && !rawBody && !headers.has("content-type")) headers.set("content-type", "application/json");
       if (mutating && !headers.has("Idempotency-Key")) headers.set("Idempotency-Key", crypto.randomUUID());
       const send = (token: string) => {
+        controller.signal.throwIfAborted();
         const scopedHeaders = new Headers(headers);
         scopedHeaders.set("Authorization", `Bearer ${token}`);
         return fetch(`${base.replace(/\/$/, "")}${path}`, { ...requestInit, cache: "no-store", redirect: "error", signal: controller.signal, headers: scopedHeaders });
       };
       let response = await send(session.access_token);
       if (response.status === 401) {
+        controller.signal.throwIfAborted();
         const refreshed = await createClient().auth.refreshSession();
         const newSession = refreshed.data.session;
         if (newSession?.access_token && newSession.user?.id !== actor) {
@@ -106,6 +114,7 @@ export async function pssApi<T>(path: string, init: PssRequestInit = {}): Promis
         else { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
       }
       const body = await response.json().catch(() => null) as (T & { ok?: boolean; error?: { message?: string; code?: string; user_safe_message?: string } }) | null;
+      controller.signal.throwIfAborted();
       if (response.status === 401) { await expireAuthSession(); throw new Error("Your session has expired. Please sign in again."); }
       if (!response.ok) throw new PssApiError(body?.error?.user_safe_message ?? body?.error?.message ?? "The PSS API request failed.", response.status, body?.error?.code);
       if (!body || typeof body !== "object" || Array.isArray(body) || body.ok === false) throw new PssApiError("Invalid or unverified API response. Refresh and confirm the record before retrying.", 502, "UNVERIFIED_API_RESPONSE");
@@ -118,10 +127,12 @@ export async function pssApi<T>(path: string, init: PssRequestInit = {}): Promis
       }
       return body;
     } catch (caught) {
-      if (caught instanceof DOMException && caught.name === "AbortError") throw new Error(mutating ? "The production API timed out. Verify whether the request was saved before retrying." : "The production API timed out. Refresh and try again.");
+      if (callerSignal?.aborted) throw callerSignal.reason;
+      if (controller.signal.aborted) throw new Error(mutating ? "The production API timed out. Verify whether the request was saved before retrying." : "The production API timed out. Refresh and try again.");
       throw caught;
     } finally {
       window.clearTimeout(timeout);
+      callerSignal?.removeEventListener("abort", abortFromCaller);
       // Uncertain response may still have committed. Always invalidate reads.
       if (mutating) { activeMutations--; invalidateReads(); }
     }

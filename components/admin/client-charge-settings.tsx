@@ -61,7 +61,11 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
   const [chargeDraft, setChargeDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const operation=useRef(false);
-  useEffect(()=>{setComparison(null);setReviewed(false);},[sourceStamp]);
+  const [observedSourceStamp,setObservedSourceStamp]=useState(sourceStamp);
+  if (observedSourceStamp!==sourceStamp) {
+    setObservedSourceStamp(sourceStamp);
+    setComparison(null);setReviewed(false);setSourceReview(null);
+  }
   const showsColoaderPicker = rules.some(rule => rule.code === "fm" && rule.condition === "coloader_pickup");
   useEffect(() => {
     if (!showsColoaderPicker || !versionId) return;
@@ -101,7 +105,10 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
     const original = baseline.find(rule => rule.code === selected);
     const [label, calculation_type, basis, value] = presets[selected] ?? ["", "fixed", "freight", "0"];
     const rule = original ? asForm(original) : { code: selected === "__custom" ? "" : selected, label, calculation_type, basis, value, minimum: "", maximum: "", condition: selected === "green_tax" ? "delivery_delhi" : selected === "cod_fee" ? "cod_or_to_pay" : selected === "appointment_delivery" || selected === "csd_army_mall" ? selected : selected === "csd_army_delivery" ? "csd_army_only" : selected === "mall_delivery" ? "mall_only" : "", enabled: true };
-    setRules(current => [...current, rule]); setDirty(true); setComparison(null); setSelected("");
+    // A source-card review must not seed a new rule with illustrative prices.
+    // Enter the source amount or explicitly set zero and disable the service.
+    const nextRule = useSource ? { ...rule, value: "", minimum:"", maximum:"" } : rule;
+    setRules(current => [...current, nextRule]); setDirty(true); setComparison(null); setReviewed(false); setSelected("");
   };
 
   const reviewDraft = () => {
@@ -150,18 +157,20 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
   const activeTerms = accounts[scope]?.charge_rules ?? [];
   const setWorkbookInputs = () => {
     if (!sourceReview) return;
-    const draftScalar = (key: string, unit: string) => {
+    const draftScalar = (key: string, unit: string, allowZero=false) => {
       if (sourceReview.missing.includes(key)) return null;
       const terms=sourceReview.terms.filter(term=>term.key===key);
       if (!terms.length || terms.some(term=>!term.extracted || term.extracted.unit!==unit || !Number.isFinite(term.extracted.amount) || term.extracted.minimum!==undefined)) return null;
       const figures=[...new Set(terms.map(term=>term.extracted!.amount))];
-      return figures.length===1 && figures[0]>0 ? String(figures[0]) : null;
+      return figures.length===1 && (allowZero ? figures[0]>=0 : figures[0]>0) ? String(figures[0]) : null;
     };
     const w = draftScalar("minimum_weight", "kg"); const d = draftScalar("divisor", "divisor");
+    const tax = draftScalar("gst", "percent", true);
     if (w !== null) setWeight(w);
     if (d !== null) setDivisor(d);
+    if (tax !== null && Number(tax)<=100) setGst(tax);
     setReviewed(false); setComparison(null); setDirty(true);
-    setStatus(w !== null || d !== null ? "Workbook figures copied as a draft only. Confirm the customer contract." : "No unambiguous weight or divisor found. Enter approved values manually.");
+    setStatus(w !== null || d !== null || tax !== null && Number(tax)<=100 ? "Workbook weight, divisor and explicit GST copied where unambiguous, as draft only. Confirm the customer contract." : "No unambiguous weight, divisor or explicit GST found. Enter approved values manually.");
   };
   const save = async (previewOnly = false) => {
     if (!loaded || !dirty || saving || operation.current || !versionId || (!accounts[scope] && !(useSource && source)) || hasDraft) return;
@@ -243,9 +252,9 @@ export function ClientChargeSettings({ clientId, versionId, hasDraft, sourceCard
       {useSource && <div className="space-y-2 rounded border border-border p-3 text-xs">
         <button type="button" className="underline" onClick={() => void loadSourceReview()}>Open workbook charge evidence</button>
         {sourceReview && <><SourceChargeEvidence review={sourceReview} />
-          <button type="button" className="underline" onClick={setWorkbookInputs}>Use unambiguous weight and divisor as draft inputs</button>
+          <button type="button" className="underline" onClick={setWorkbookInputs}>Use unambiguous weight, divisor and GST as draft inputs</button>
           <details><summary className="cursor-pointer">Compare against the published charge configuration</summary><div className="max-h-64 overflow-auto"><table className="w-full text-left"><thead><tr><th>Charge</th><th>Published configuration</th><th>Workbook sources</th></tr></thead><tbody>
-            {requiredSourceRules.map(code => { const explicit = activeTerms.find(item => item.code === code); const live = explicit ?? baseline.find(item => item.code === code); const keys = ({ minimum_freight: ["shipment_minimum"], cod_fee: ["cod","to_pay","cheque_handling"], csd_army_mall: ["csd_army_delivery","mall_delivery"], oda: ["oda","oda_eligibility","oda_exemptions"] } as Record<string,string[]>)[code] ?? [code];
+            {requiredSourceRules.map(code => { const explicit = activeTerms.find(item => item.code === code); const live = explicit ?? baseline.find(item => item.code === code); const keys = ({ minimum_freight: ["shipment_minimum"], cod_fee: ["cod","to_pay","cheque_handling","combined_to_pay_cod"], csd_army_mall: ["csd_army_delivery","mall_delivery","combined_csd_army_mall"], owner_risk: ["owner_risk","unconfirmed_risk"], carrier_risk: ["carrier_risk","unconfirmed_risk"], oda: ["oda","oda_eligibility","oda_exemptions"] } as Record<string,string[]>)[code] ?? [code];
               const evidence = sourceReview.terms.filter(item => keys.includes(item.key));
               return <tr key={code} className="border-t"><th scope="row">{code}</th><td>{live ? (explicit ? "Courier: " : "Client baseline: ") + (live.enabled ? [String(live.value), live.calculation_type, live.basis, live.minimum_value == null ? "" : "min " + live.minimum_value, live.condition ?? ""].filter(Boolean).join(" / ") : "disabled") : "No stored rule shown; check quote"}</td><td>{evidence.map((term,i) => <span className="block" key={i}>{term.sheet}!{term.extracted?.amountCell ?? term.cells[0]?.cell}{term.extracted ? " = " + term.extracted.amount + " " + term.extracted.unit : " (review raw row)"}</span>)}</td></tr>;
             })}

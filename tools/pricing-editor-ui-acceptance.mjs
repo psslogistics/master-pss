@@ -40,6 +40,7 @@ async function pssApi(url,init={}) {
  throw Error("Unexpected isolated request: "+url);
 }
 globalThis.fetch=async(url,init)=>{
+ if(url.startsWith("/api/admin/rate-cards?")) { const q=new URLSearchParams(url.split("?")[1]);assert.equal(q.get("reviewCardId"),"c-source");assert.equal(q.get("clientId"),"c");assert.equal(q.get("account"),"other");return Response.json({updated_at:timestamp,laneCount:256,review:{terms:[{key:"minimum_weight",sheet:"Fixture",cells:[],extracted:{unit:"kg",amount:20,amountCell:"A1"}},{key:"gst",sheet:"Fixture",cells:[],extracted:{unit:"percent",amount:18,amountCell:"A2"}},{key:"docket",sheet:"Fixture",cells:[],extracted:{unit:"per LR",amount:55,amountCell:"A3"}},{key:"divisor",sheet:"Fixture",cells:[],extracted:{unit:"divisor",amount:2832,amountCell:"A4"}}],missing:[],warnings:[]}}); }
  if(url==="/api/admin/rate-cards" && (!init||init.method!=="POST")) return new Response(JSON.stringify({rateCards:cards}),{headers:{"content-type":"application/json"}});
  throw Error("Unexpected isolated fetch: "+url);
 };
@@ -47,6 +48,7 @@ const mockRequire=(specifier)=>{
  if(specifier==="@/lib/client-identity")return identity;
  if(specifier==="@/lib/pricing-editor")return pricing;
  if(specifier==="@/lib/pss-api")return {pssApi};
+ if(specifier==="@/components/admin/source-charge-evidence")return {SourceChargeEvidence:()=>React.createElement("span",{},"Synthetic source evidence")};
  if(specifier==="@/components/admin/admin-provider")return {useAdmin:()=>({clients})};
  if(specifier==="@/components/admin/client-charge-settings")return {ClientChargeSettings:()=>React.createElement("div",{"data-testid":"courier-settings"},"Synthetic courier child")};
  return require(specifier);
@@ -80,11 +82,23 @@ await action(()=>choose(client(),"c"));
 assert.match(text(),/Synthetic history unavailable/);assert.equal(button("Save draft"),undefined);assert.doesNotMatch(text(),/456\.00/);
 cFail=false;
 await action(()=>button("Retry pricing load").click());
-assert.equal(field("Minimum chargeable weight kg").value,"20");assert.equal(button("Publish pricing version").disabled,true,"new client must choose source, not hidden defaults");
+assert.equal(field("Minimum chargeable weight kg").value,"");assert.equal(button("Publish pricing version").disabled,true,"new client must choose source and enter explicit terms, not hidden defaults");
 const sourceSelect=()=>[...document.querySelectorAll("select")].find(s=>s.parentElement.textContent.includes("Source rate card"));
 await action(()=>choose(sourceSelect(),"c-source"));
 assert.equal(document.querySelector('input[aria-label="other N1 to N1 rate per kg"]').value,"40");
-assert.equal(button("Publish pricing version").disabled,false);
+assert.equal(button("Publish pricing version").disabled,true,"selecting the matrix alone cannot publish a new client's tariff");
+await action(()=>button("Review selected baseline workbook").click());
+await action(()=>button("Copy unambiguous baseline values as draft").click());
+assert.equal(field("Minimum chargeable weight kg").value,"20");assert.equal(field("Volumetric divisor").value,"2832");assert.equal(field("Fuel %").value,"","missing fuel must not become a placeholder");
+const newApproval=[...document.querySelectorAll("label")].find(x=>x.textContent.includes("I reviewed the exact source")).querySelector("input");
+await action(()=>newApproval.click());assert.equal(button("Publish pricing version").disabled,true,"review checkbox cannot turn missing charges into approved prices");
+assert.equal(postCalls.length,0);
+const nativeSet=Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,"value").set;
+for(const [label,value] of [["Fuel %","15"],["FM ₹ per kg","0"],["ODA / OPA ₹ per kg","3"],["ODA / OPA minimum ₹","650"],["FOV %","0"],["FOV minimum ₹","0"],["RTO ₹ per kg","0"],["Minimum freight ₹","350"]]) await action(()=>{const input=field(label);nativeSet.call(input,value);input.dispatchEvent(new dom.window.Event("input",{bubbles:true}));});
+assert.equal(field("Fuel %").value,"15");
+assert.equal(button("Publish pricing version").disabled,true,"edits invalidate review approval");
+await action(()=>newApproval.click());assert.equal(button("Publish pricing version").disabled,false,"explicit approved terms and matching source enable publish");
+assert.equal(postCalls.length,0,"no actual mutation during readiness test");
 await action(()=>choose(client(),"b"));
 assert.equal(field("Minimum chargeable weight kg").value,"31");
 cards=cards.map(c=>c.client_id==="b"?{...c,updated_at:"2026-12-24T10:00:00Z",normalized_matrix_json:matrix(25)}:c);

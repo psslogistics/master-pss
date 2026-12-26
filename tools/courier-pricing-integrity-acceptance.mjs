@@ -33,7 +33,7 @@ const checkbox=label=>[...document.querySelectorAll("label")].find(el=>el.textCo
 const change=(el,v)=>{el.value=v;el.dispatchEvent(new Event("change",{bubbles:true}));};
 await act(render);await act(()=>change(document.querySelector("select"),"EXACT"));
 await act(()=>checkbox("Publish the lanes from").click());await act(()=>button("Open workbook charge evidence").click());
-await act(()=>button("Use unambiguous weight and divisor as draft inputs").click());
+await act(()=>button("Use unambiguous weight, divisor and GST as draft inputs").click());
 const weight=[...document.querySelectorAll("label")].find(el=>el.textContent.startsWith("Minimum chargeable kg")).querySelector("input");
 assert.equal(weight.value,"20","ambiguous workbook weight must not be copied even when one extracted unit looks like kg");
 await act(()=>checkbox("I reviewed the source").click());assert.equal(button("Compare active vs. draft quotes").disabled,false);

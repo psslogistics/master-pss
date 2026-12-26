@@ -10,6 +10,7 @@ export type SourceCard = { id: string; client_id: string; account_code: string; 
 
 export const initialValues = { docket: "50", fuel: "10", fov: "0.3", fovMin: "80", oda: "3", odaMin: "750", rto: "0", fm: "1", minFreight: "0", gst: "18", minimumWeight: "20", divisor: "5000" };
 export type PricingValues = typeof initialValues;
+export const blankPricingValues: PricingValues = Object.fromEntries(Object.keys(initialValues).map(key=>[key, ""])) as PricingValues;
 export const fixedCodes = new Set(["docket", "fuel", "fm", "oda", "fov", "rto", "minimum_freight"]);
 const kinds = new Set(["fixed","percent","per_kg","minimum","maximum"]);
 const bases = new Set(["freight","freight_plus_docket","invoice_value","chargeable_weight","subtotal"]);
@@ -51,7 +52,7 @@ export async function readPricingSnapshot(api: Api, clientId: string): Promise<S
   if (!Array.isArray(list.data) || list.data.some(row => !record(row) || row.client_id !== clientId || typeof row.id !== "string" || !row.id || typeof row.status !== "string")) throw new Error("Pricing history could not be verified for this exact client.");
   const versions = (list.data as PricingVersion[]).filter(row => (!row.provider || row.provider === "delhivery") && (!row.service_level || row.service_level === "b2b"));
   const latest = versions.find(row => row.status === "draft") ?? versions.find(row => row.status === "active") ?? versions[0];
-  if (!latest) return { versions, version: null, matrices: {}, rules: [], values: { ...initialValues }, override: "", customRules: [], source: null };
+  if (!latest) return { versions, version: null, matrices: {}, rules: [], values: { ...blankPricingValues }, override: "", customRules: [], source: null };
   const response = await api<{ data?: { version?: PricingVersion; rate_matrices?: Record<string, MatrixRow[]>; charge_rules?: StoredRule[]; default_client_charge_rules?: StoredRule[]; oda_minimum_override?: number | null } }>("/v1/pricing/versions/" + encodeURIComponent(latest.id), { cache: "no-store" });
   const data = response.data, version = data?.version;
   if (!version || version.id !== latest.id || version.client_id !== clientId || version.status !== latest.status || !positive(version.minimum_weight_kg) || !positive(version.volumetric_divisor) || !nonnegative(version.gst_percent) || version.gst_percent > 100) throw new Error("Saved pricing policy is missing or does not match this client. Reload before editing.");
@@ -81,6 +82,7 @@ export async function readPricingSnapshot(api: Api, clientId: string): Promise<S
 
 /** Keep existing calculation metadata, conditions, caps, disabled flags and ordering on a baseline edit. */
 export function buildSharedPricing(values: PricingValues, customRules: CustomChargeRule[], original: StoredRule[], overrideText: string, matrices: Record<string, MatrixRow[]>) {
+  if (!original.length && [values.docket,values.fuel,values.fov,values.fovMin,values.oda,values.odaMin,values.rto,values.fm,values.minFreight].some(value=>!numberOk(value))) throw new Error("For a new client, enter every shared charge from the approved tariff (explicit 0 if not applicable). No sample charges are assumed.");
   if (!numberOk(values.gst) || Number(values.gst)>100 || !numberOk(values.minimumWeight) || Number(values.minimumWeight)<=0 || !numberOk(values.divisor) || Number(values.divisor)<=0) throw new Error("Enter a valid GST rate, positive minimum weight and volumetric divisor.");
   if (!isStandardMatrix(matrices.other) || Object.values(matrices).some(rows => !matrixIsValid(rows))) throw new Error("Shared publication requires 256 unique positive Standard B2B lanes and valid exact account matrices.");
   const override = overrideText.trim();
@@ -100,7 +102,7 @@ export function buildSharedPricing(values: PricingValues, customRules: CustomCha
     const prior = original.find(rule => rule.code === item.code);
     if (!prior && !item.value.trim()) { if (item.code === "fov" && values.fovMin.trim()) throw new Error("Enter the FOV rate when providing its minimum."); continue; }
     if (!numberOk(item.value)) throw new Error("Enter a non-negative amount for " + item.label + ".");
-    const minText = item.code === "fov" ? values.fovMin : prior ? prior.minimum_value?.toString() ?? "" : item.minimum ?? "";
+    const minText = item.code === "fov" ? values.fovMin : item.code === "oda" ? values.odaMin : prior ? prior.minimum_value?.toString() ?? "" : item.minimum ?? "";
     const maxText = prior?.maximum_value?.toString() ?? "";
     if ((minText && !numberOk(minText)) || (maxText && !numberOk(maxText)) || (minText && maxText && Number(minText)>Number(maxText))) throw new Error("Invalid minimum or cap for " + item.label + ".");
     rules.push({ code:item.code, label:prior?.label ?? item.label, calculation_type:prior?.calculation_type ?? item.calculation_type, basis:prior?.basis ?? item.basis, value:Number(item.value), minimum:minText ? Number(minText) : undefined, maximum:maxText ? Number(maxText) : undefined, enabled:prior ? prior.enabled!==0 : true, marker:prior ? prior.marker==="*"?"*":undefined : item.marker, condition:prior ? prior.condition || undefined : item.condition, display_order:prior?.display_order ?? item.display_order });

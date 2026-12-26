@@ -88,6 +88,53 @@ assert.equal(labeled.body.preview.rows.find(r => r.origin_zone === "N1" && r.des
 const duplicateHeader = reorderedMatrix.replace("From,NE2,NE1", "From,NE2,NE2");
 assert.equal((await upload(duplicateHeader, { preview: true, account: "other" })).status, 400);
 
+// Compact client templates, regardless of the courier account label.
+const compact = reorderedMatrix + '\n\nCharge,Calculation,Unit Charge,minmum\nprocessing,Docket,75\nfuel charges,%age,15\nrov_owner risk,,0.1 as per invoice value or 100,,max. 10000 liability\ncsd_army_and mall delivery,LR,5,700\nto_pay and cod charges,Per LR,100\nmin_chg_wt,Per LR,20\ngreen_tax,base_kg,0.5,50,while delivering shipment in Delhi\nappoinment delivery,3 per kg,500\nmin billing charges,,400\nODA Charges,,Min. Chargeable Amount (Rs.)\nODA,3 per kg,500\ngst,18%';
+const compactResult = await upload(compact,{preview:true,account:"SYNTHETIC-NEW-COURIER"});
+assert.equal(compactResult.status,200); assert.equal(compactResult.body.preview.laneCount,256);
+const compactReview=compactResult.body.preview.sourceReview;
+const compactValue=(key)=>compactReview.terms.find(t=>t.key===key && t.extracted)?.extracted;
+for(const [key,unit,amount,minimum] of [["docket","per LR",75,undefined],["fuel","percent",15,undefined],["minimum_weight","kg",20,undefined],["green_tax","per kg",0.5,50],["appointment_delivery","per kg",3,500],["shipment_minimum","per LR",400,undefined],["oda","per kg",3,500],["gst","percent",18,undefined],["combined_csd_army_mall","per LR",5,700],["combined_to_pay_cod","per LR",100,undefined]]) {
+  assert.equal(compactValue(key)?.unit,unit,key); assert.equal(compactValue(key)?.amount,amount,key); assert.equal(compactValue(key)?.minimum,minimum,key);
+}
+assert(compactReview.terms.some(t=>t.key==="unconfirmed_risk"&&!t.extracted&&t.cells.some(c=>c.value.includes("10000"))));
+assert(compactReview.missing.includes("owner_risk")&&compactReview.missing.includes("carrier_risk"));
+const decimalGst = await upload(compact.replace("gst,18%","gst,0.18"),{preview:true,account:"other"});
+assert(decimalGst.body.preview.sourceReview.missing.includes("gst"),"a bare decimal is not an explicit percentage");
+const unknown = await upload(compact+'\nSpecial Remote Handling,,upon request 200\n\nFuel surcharge @ 10% on freight',{preview:true,account:"other"});
+assert(unknown.body.preview.sourceReview.terms.some(t=>t.key==="unclassified_charge"&&t.cells.some(c=>c.value.includes("upon request"))));
+assert(unknown.body.preview.sourceReview.terms.some(t=>t.key==="unclassified_charge"&&t.cells.some(c=>c.value.includes("Fuel surcharge @"))));
+// Side-by-side charge lists must not be lost because a lane starts the row.
+const sidePairs=[["Docket","100"],["Fuel","12%"],["Owner Risk","50"],["ODA","4 per kg and Min. 650"],["FM Charge","1 Per kg"],["Min. Charge","400"],["Min. Weight","15Kg."]];
+const sideSource=reorderedMatrix.split("\n").map((r,i)=>i>0&&i<=sidePairs.length?r+",,,"+sidePairs[i-1].join(","):r).join("\n");
+const side=await upload(sideSource,{preview:true,account:"any-other-account"}); assert.equal(side.status,200);
+for(const [key,amount,minimum] of [["docket",100,undefined],["fuel",12,undefined],["owner_risk",50,undefined],["oda",4,650],["fm",1,undefined],["shipment_minimum",400,undefined],["minimum_weight",15,undefined]]) {
+  const term=side.body.preview.sourceReview.terms.find(t=>t.key===key&&t.extracted);
+  assert.equal(term?.extracted.amount,amount,key); assert.equal(term?.extracted.minimum,minimum,key); assert.match(term.extracted.amountCell,/^U/);
+}
+assert(side.body.preview.sourceReview.missing.includes("gst"));
+const longRows=standard.flatMap((from,i)=>standard.map((to,j)=>`${to},${10+i*16+j},${from}`));
+const longSource=["Destination Zone,Rate per kg,Source Zone",...longRows].join("\n");
+const longPreview=await upload(longSource,{preview:true,account:"new-courier"});
+assert.equal(longPreview.status,200); assert.equal(longPreview.body.preview.laneCount,256);
+assert.equal(longPreview.body.preview.rows.find(r=>r.origin_zone==="N2"&&r.destination_zone==="N1").rate_per_kg,26);
+for(const bad of [["Destination Zone,Rate per kg,Source Zone",...longRows.slice(1)].join("\n"),longSource+"\nN1,9999,N1",longSource+"\nUNKNOWN,1,UNKNOWN",longSource.replace("N1,10,N1","N1,,N1")]) assert.equal((await upload(bad,{preview:true,account:"other"})).status,400);
+assert.equal((await upload(reorderedMatrix+'\nSource,Destination,Rate per kg\n',{preview:true,account:"other"})).status,200,"blank long-form template is not a second tariff");
+assert.equal((await upload(reorderedMatrix+'\n'+longSource,{preview:true,account:"other"})).status,400,"wide and long claims disagree");
+// Generate arbitrary courier targets and rotate directional columns and rows.
+// Verify every lane, not just summary totals or two named CFT accounts.
+for(let n=0;n<32;n++){
+  const cols=[...standard.slice(n%16),...standard.slice(0,n%16)];
+  const origins=n%2?[...standard].reverse():standard;
+  const expected=(o,d)=>Number((1+n/100+standard.indexOf(o)/10+standard.indexOf(d)/1000).toFixed(3));
+  const content=n%2 ? ["Destination Zone,Source Zone,Rate per kg",...origins.flatMap(o=>cols.map(d=>`${d},${o},${expected(o,d)}`))].join("\n") : ["From,"+cols.join(","),...origins.map(o=>[o,...cols.map(d=>expected(o,d))].join(","))].join("\n");
+  const out=await upload(content+`\n\nCharge,Calculation,Unit Charge,Minimum\nprocessing,Docket,${50+n}\nfuel,%age,${10+n/10}\nmin_chg_wt,kg,${20+n/10}`,{preview:true,account:`COURIER-TEST-${n}`});
+  assert.equal(out.status,200);assert.equal(out.body.preview.laneCount,256);
+  for(const row of out.body.preview.rows)assert.equal(row.rate_per_kg,expected(row.origin_zone,row.destination_zone));
+  assert.equal(out.body.preview.sourceReview.terms.find(t=>t.key==="docket").extracted.amount,50+n);
+}
+assert.equal(writes.length,0,"compact/long/unknown preview tests must not persist anything");
+
 const evidence = await upload(matrix() + '\r\nfsc,"Fuel surcharge; amount, but no basis",%age,15\r\nmin_lr_charge,,LR,250\r\nrov_owner,,dcn,0,25\r\ndivisor,,base_mul,4500\r\nmin_chg_wt,,LR,20', { preview: true });
 assert.equal(evidence.status, 200);
 assert.equal(evidence.body.preview.sourceReview.terms.find(row => row.key === "owner_risk").extracted.amount, 0, "an explicit zero survives");

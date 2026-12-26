@@ -180,7 +180,7 @@ async function zipEntries(bytes: Uint8Array) {
     if(dataOffset+compressedSize>directoryOffset || new TextDecoder("utf-8",{fatal:true}).decode(bytes.slice(localOffset+30,localOffset+30+localNameLength))!==name) throw new Error(XLSX_LIMIT);
     cursor=next;
     // Embedded images and unrelated XML cannot consume the parser's expansion budget.
-    if(!/^xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|worksheets\/[^/]+\.xml)$/.test(name)) continue;
+    if(!/^xl\/(?:workbook\.xml|_rels\/workbook\.xml\.rels|sharedStrings\.xml|styles\.xml|worksheets\/[^/]+\.xml)$/.test(name)) continue;
     if(uncompressedSize>MAX_EXPANDED_ENTRY || expanded+uncompressedSize>MAX_EXPANDED_WORKBOOK || (method!==0 && method!==8)) throw new Error(XLSX_LIMIT);
     const compressed=bytes.slice(dataOffset,dataOffset+compressedSize);
     const entry=method===0?compressed:await inflateRaw(compressed,uncompressedSize,MAX_EXPANDED_WORKBOOK-expanded);
@@ -194,7 +194,7 @@ async function zipEntries(bytes: Uint8Array) {
 type SourceTerm = { key: string; sheet: string; cells: Array<{ cell: string; value: string }>; extracted?: { unit: string; amount: number; minimum?: number; amountCell: string; minimumCell?: string } };
 type SourceReview = { terms: SourceTerm[]; missing: string[]; warnings: string[] };
 const TERM_KEYS: Record<string, string> = {
-  fsc: "fuel", fuel: "fuel", fuel_surcharge: "fuel", docket: "docket", docket_charge: "docket",
+  fsc: "fuel", fuel: "fuel", fuel_surcharge: "fuel", fuel_charges: "fuel", fuel_charge: "fuel", docket: "docket", docket_charge: "docket",
   lr_charge: "docket", docket_charges: "docket", processing: "docket", min_lr_charge: "shipment_minimum",
   minimum_freight: "shipment_minimum", minimum_billing_charge: "shipment_minimum",
   min_chg_wt: "minimum_weight", minimum_weight: "minimum_weight", minimum_chargeable_weight: "minimum_weight",
@@ -213,10 +213,10 @@ const TERM_KEYS: Record<string, string> = {
   max_dead_wt: "maximum_dead_weight", liability_limit: "liability_limit", intra_city_rate: "intracity",
   fuel_base_rate: "dynamic_fuel", change_in_fuel_rate: "dynamic_fuel", change_in_freight: "dynamic_fuel",
   fuel_hike_threshold: "dynamic_fuel", fuel_hike_duration: "dynamic_fuel",
-  first_mile: "fm", first_mile_charge: "fm", final_mile_charge: "lm", docket_fee: "docket",
-  minimum_shipment_charge: "shipment_minimum", minimum_billable_weight: "minimum_weight",
-  courier_risk: "carrier_risk", courier_insurance: "carrier_risk", owner_risk_charge: "owner_risk",
-  appointment_delivery_charge: "appointment_delivery", mall_delivery_charge: "mall_delivery",
+  first_mile: "fm", first_mile_charge: "fm", fm_charge: "fm", final_mile_charge: "lm", lm_charge: "lm", docket_fee: "docket", min_charge: "shipment_minimum",
+  minimum_shipment_charge: "shipment_minimum", minimum_billable_weight: "minimum_weight", min_billing_charges: "shipment_minimum", min_billing_charge: "shipment_minimum", minimum_billing_charges: "shipment_minimum", min_weight: "minimum_weight",
+  courier_risk: "carrier_risk", courier_insurance: "carrier_risk", owner_risk_charge: "owner_risk", insurance: "carrier_risk", insaurance: "carrier_risk", rov_owner_risk: "unconfirmed_risk",
+  appointment_delivery_charge: "appointment_delivery", appoinment_delivery: "appointment_delivery", mall_delivery_charge: "mall_delivery", csd_army_and_mall_delivery: "combined_csd_army_mall", to_pay_and_cod_charges: "combined_to_pay_cod",
   cash_on_delivery: "cod", cod_charge: "cod", to_pay_charge: "to_pay", oda_charge: "oda",
   fuel_hike_application: "dynamic_fuel", fuel_hike_logic: "dynamic_fuel", fuel_hike_location: "dynamic_fuel",
 };
@@ -236,12 +236,13 @@ function tableColumns(row: string[]): TermTable | undefined {
     return matches.length === 1 ? matches[0] : -1;
   };
   const label = col(["charge", "charge_name", "charge_type", "fee", "fee_name", "surcharge", "surcharge_name", "billing_term", "particulars"]);
-  const amount = col(["amount", "rate", "value", "charges", "charge_amount", "charge_rate", "rate_value"]);
+  const amount = col(["amount", "rate", "value", "charges", "charge_amount", "charge_rate", "rate_value", "unit_charge"]);
   if (label < 0 || amount < 0) return undefined;
-  return { label, amount, unit: col(["unit", "uom", "charge_unit", "rate_unit", "billing_unit", "calculation_type"]),
-    minimum: col(["minimum", "min", "minimum_charge", "min_charge", "min_amount", "minimum_amount", "floor"]) };
+  return { label, amount, unit: col(["unit", "uom", "charge_unit", "rate_unit", "billing_unit", "calculation_type", "calculation"]),
+    minimum: col(["minimum", "min", "minimum_charge", "min_charge", "min_amount", "minimum_amount", "floor", "minmum", "minimum_chargeable_amount_rs"]) };
 }
 function termAmount(value: string | undefined): number | null {
+  if ((value?.length ?? 0)>128) return null;
   const cleaned = (value ?? "").trim().replace(/^(?:₹|INR\s+|Rs\.?\s+)/i, "").replace(/\s*%$/, "");
   // Strip grouping only when it is valid Western or Indian currency grouping.
   const numeric = /^(?:\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d+)?$/.test(cleaned)
@@ -252,6 +253,25 @@ function sourceCell(column: number, row: number) {
   let letters = "";
   for (let n = column + 1; n > 0; n = Math.floor((n - 1) / 26)) letters = String.fromCharCode(65 + (n - 1) % 26) + letters;
   return letters + (row + 1);
+}
+// Headerless pairs (including a charge list next to a matrix) carry their
+// own evidence. Never infer a percentage from an unformatted decimal, or
+// split a combined service into two billable fees.
+function compactPair(key: string, value: string, column: number, row: number): SourceTerm["extracted"] {
+  const numeric = "(\\d+(?:\\.\\d+)?|\\.\\d+)";
+  const raw = value.trim();
+  if (raw.length>700) return undefined;
+  const rate = raw.match(new RegExp("^" + numeric + "\\s*(?:per\\.?\\s*kg\\.?|/\\s*kg\\.?)(?:\\s*(?:and|or|,|;)\\s*min(?:imum)?\\.?\\s*(?:₹|INR\\s*)?" + numeric + ")?$", "i"));
+  const percent = raw.match(new RegExp("^" + numeric + "\\s*%(?:\\s*(?:and|or|,|;)\\s*min(?:imum)?\\.?\\s*(?:₹|INR\\s*)?" + numeric + ")?$", "i"));
+  const weight = raw.match(new RegExp("^" + numeric + "\\s*kg\\.?$", "i"));
+  const cell = sourceCell(column,row);
+  if ([rate,percent,weight].some(match=>match && match.slice(1).some(part=>part!==undefined && termAmount(part)===null))) return undefined;
+  if (rate && ["oda","fm","lm","appointment_delivery","green_tax","csd_army_delivery","mall_delivery","combined_csd_army_mall"].includes(key)) return {unit:"per kg",amount:Number(rate[1]),amountCell:cell,...(rate[2]!==undefined?{minimum:Number(rate[2]),minimumCell:cell}:{})};
+  if (percent && ["fuel","gst","carrier_risk","fov","rov","cod"].includes(key)) return {unit:"percent",amount:Number(percent[1]),amountCell:cell,...(percent[2]!==undefined?{minimum:Number(percent[2]),minimumCell:cell}:{})};
+  if (key==="minimum_weight" && weight) return {unit:"kg",amount:Number(weight[1]),amountCell:cell};
+  const amount = termAmount(raw);
+  if (amount!==null && !/%\s*$/.test(raw) && ["docket","owner_risk","shipment_minimum","to_pay","cod","combined_to_pay_cod"].includes(key)) return {unit:"per LR",amount,amountCell:cell};
+  return undefined;
 }
 const isConsumerSheet = (name: string) => /(?:^|[^a-z0-9])B2C(?:$|[^a-z0-9])/i.test(name);
 function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceReview {
@@ -283,11 +303,35 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
         odaSlabTable = true; table = undefined;
       } else if (label !== "oda") odaSlabTable = false;
       if (!key) {
-        if (structured && label && termAmount(row[structured.amount]) !== null) {
-          warnings.add(name + " " + sourceCell(labelCol, index) + ": unrecognized charge “" + row[labelCol].trim().slice(0, 120) + "”. Review the source.");
+        // A carrier workbook can put its charges alongside the lanes, rather
+        // than beneath them. Separate these exact label/value pairs from the
+        // numeric matrix, with original column provenance.
+        if (!structured) for (let col = first + 1; col + 1 < row.length && terms.length < 150; col++) {
+          const sideKey = termKey(termLabel(row[col] ?? ""));
+          const value = row[col + 1]?.trim();
+          if (!sideKey || !value || !/\d/.test(value)) continue;
+          const extracted = compactPair(sideKey,value,col+1,index);
+          terms.push({key:sideKey,sheet:name,cells:[{cell:sourceCell(col,index),value:row[col].trim().slice(0,700)},{cell:sourceCell(col+1,index),value:value.slice(0,700)}],extracted});
+          if (extracted) found.add(sideKey); else warnings.add(name + " " + sourceCell(col,index) + ": unconfirmed side-table charge. Review the unit and formula.");
+          if (sideKey==="fm") warnings.add("Confirm if first-mile charges are restricted to coloader pickups.");
+          if (sideKey==="owner_risk" && extracted) warnings.add("Confirm whether the owner-risk amount is flat per shipment.");
+          col++;
+        }
+        if (terms.length>=150) {warnings.add("Terms were capped at 150 rows. Review the full workbook before publishing.");break;}
+        const unknownTableTerm = structured && label && (row[structured.amount]?.trim() || row[structured.minimum]?.trim());
+        const proseTerm = !structured && /\b(?:surcharge|docket|insurance|freight|fuel|tax|gst|handling|delivery|minimum|charge|charges|oda|cod)\b/i.test(row[first] ?? "") && /\d/.test(row.slice(first, first + 8).join(" "));
+        if (unknownTableTerm || proseTerm) {
+          const cap = Math.min(row.length, Math.max(labelCol + 9, (structured?.amount ?? -1) + 1, (structured?.minimum ?? -1) + 1, (structured?.unit ?? -1) + 1));
+          const start = Math.min(labelCol, ...[structured?.amount, structured?.minimum, structured?.unit].filter((col): col is number => col !== undefined && col >= 0));
+          const cells = row.slice(start, cap).flatMap((value, offset) => value?.trim() ? [{ cell: sourceCell(start + offset, index), value: value.trim().slice(0, 700) }] : []);
+          terms.push({key: "unclassified_charge", sheet: name, cells});
+          warnings.add(name + " " + sourceCell(labelCol, index) + ": unrecognized charge or tariff note “" + (row[labelCol] ?? "").trim().slice(0, 120) + "”. Review the source evidence; no amount inferred.");
+          if (terms.length >= 150) { warnings.add("Terms were capped at 150 rows. Review the full workbook before publishing."); break; }
         }
         continue;
       }
+      if (key === "unconfirmed_risk") warnings.add(name + " " + sourceCell(labelCol, index) + ": risk label conflicts with the invoice-value terms; confirm owner versus courier risk before mapping it.");
+      if (key === "combined_csd_army_mall" || key === "combined_to_pay_cod") warnings.add(name + " " + sourceCell(labelCol, index) + ": combined service charge; confirm applicability before mapping to individual services. Never charge both automatically.");
       if (key === "fm" && row.some(cell => /co[-\s]?loaders?/i.test(cell))) warnings.add("First-mile terms mention coloaders. Confirm and map eligible pickup warehouses; do not apply the fee to all pickups.");
       if (key === "oda_eligibility") warnings.add("Check whether ODA is based on pickup, delivery, or both. The fee and its eligibility are separate terms.");
       // Show coordinates and original values, including explicit zero. These
@@ -297,10 +341,25 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
       const cells = row.slice(evidenceStart, evidenceEnd).flatMap((value, offset) => value?.trim()
         ? [{ cell: sourceCell(evidenceStart + offset, index), value: value.trim().slice(0, 700) }] : []);
       const unitIndex = structured?.unit ?? row.findIndex((value, col) => col > labelCol && col < labelCol + 8 && chargeUnits.has(value.trim().toLowerCase()));
-      const amountIndex = structured?.amount ?? (unitIndex >= 0 ? unitIndex + 1 : -1);
-      const minimumIndex = structured?.minimum ?? (amountIndex >= 0 && ["owner_risk","carrier_risk","fm","lm","appointment_delivery","green_tax","csd_army_delivery","mall_delivery"].includes(key) ? amountIndex + 1 : -1);
-      const sourceAmount = row[amountIndex] ?? "";
-      const explicitUnit = chargeUnits.get((row[unitIndex] ?? "").trim().toLowerCase());
+      let amountIndex = structured?.amount ?? (unitIndex >= 0 ? unitIndex + 1 : -1);
+      let minimumIndex = structured?.minimum ?? (amountIndex >= 0 && ["owner_risk","carrier_risk","fm","lm","appointment_delivery","green_tax","csd_army_delivery","mall_delivery","cod","demurrage","reattempt","fov","oda","combined_csd_army_mall","combined_to_pay_cod"].includes(key) ? amountIndex + 1 : -1);
+      const calculation = (row[unitIndex] ?? "").trim();
+      let sourceAmount = row[amountIndex] ?? "";
+      let explicitUnit = chargeUnits.get(calculation.toLowerCase());
+      // Compact charge tables may put the per-kg rate in Calculation and
+      // the floor in Unit Charge. Recognize only the complete, explicit pattern.
+      const inlineRate = calculation.match(/^(\d+(?:\.\d+)?)\s*(?:per\s*kg\.?|\/\s*kg)$/i);
+      if (structured && ["appointment_delivery", "oda", "fm", "lm", "green_tax", "combined_csd_army_mall"].includes(key) && inlineRate && termAmount(sourceAmount) !== null && !row[minimumIndex]?.trim()) {
+        minimumIndex = amountIndex; amountIndex = unitIndex; sourceAmount = inlineRate[1]; explicitUnit = "per kg";
+      }
+      // In the compact header the GST value may be in Calculation, not Unit Charge.
+      // An explicit percent (including Excel percent formatting) is required.
+      if (structured && key === "gst" && !sourceAmount.trim() && /^\d+(?:\.\d+)?%$/.test(calculation)) {
+        amountIndex = unitIndex; sourceAmount = calculation; explicitUnit = "percent";
+      }
+      if (structured && key === "docket" && /^docket$/i.test(calculation)) explicitUnit = "per LR";
+      if (structured && key === "shipment_minimum" && !calculation && termAmount(sourceAmount) !== null) explicitUnit = "per LR";
+      if (key === "minimum_weight" && explicitUnit === "per LR" && /^(?:min_chg_wt|minimum_weight|minimum_chargeable_weight|minimum_billable_weight|min_weight)$/.test(label)) explicitUnit = "kg";
       const unit = key === "minimum_weight" ? (explicitUnit === "kg" ? "kg" : undefined) : explicitUnit ?? (/%\s*$/.test(sourceAmount) ? "percent" : /^(?:₹|INR\s+|Rs\.?\s+)/i.test(sourceAmount.trim()) ? "flat" : undefined);
       const amount = termAmount(sourceAmount);
       const minimum = termAmount(row[minimumIndex]);
@@ -308,6 +367,7 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
       const conflictingUnit = /%\s*$/.test(sourceAmount) && explicitUnit !== undefined && !explicitUnit.startsWith("percent");
       let extracted: SourceTerm["extracted"] = unit && amount !== null && validMinimum && !conflictingUnit
         ? { unit, amount, amountCell: sourceCell(amountIndex, index), ...(minimum !== null ? { minimum, minimumCell: sourceCell(minimumIndex, index) } : {}) } : undefined;
+      if (!extracted && !structured && row[labelCol+1]?.trim() && !row.slice(labelCol+2,labelCol+8).some(cell=>cell.trim())) extracted=compactPair(key,row[labelCol+1],labelCol+1,index);
       if (odaSlabTable && label === "oda") {
         const [lower, upper, perKg, floor] = Array.from({ length: 4 }, (_, i) => requiredRate(row[labelCol + i + 1]));
         if (lower == null || upper == null || upper <= lower || perKg == null || floor == null) {
@@ -317,7 +377,7 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
           extracted = { unit: "per kg (ODA band)", amount: perKg, minimum: floor, amountCell: sourceCell(labelCol + 3, index), minimumCell: sourceCell(labelCol + 4, index) };
         }
       }
-      if (!extracted && structured && sourceAmount.trim()) warnings.add(name + " " + sourceCell(labelCol, index) + ": charge has an unclear unit, amount or minimum. Review the source.");
+      if (!extracted && (structured && (sourceAmount.trim() || calculation) || key === "unconfirmed_risk")) warnings.add(name + " " + sourceCell(labelCol, index) + ": charge has an unclear unit, amount or minimum. Review the source.");
       terms.push({ key, sheet: name, cells, extracted });
       if (extracted) found.add(key);
       if (terms.length >= 150) { warnings.add("Terms were capped at 150 rows. Review the full workbook before publishing."); break; }
@@ -339,7 +399,8 @@ function reviewTerms(sheets: Array<{ name: string; rows: string[][] }>): SourceR
     const candidates = terms.filter(term => term.key === key && term.extracted);
     const fixed = key === "oda" ? candidates.filter(term => term.extracted!.unit !== "per kg (ODA band)") : candidates;
     const values = new Set(fixed.map(({ extracted }) => JSON.stringify([extracted!.unit, extracted!.amount, extracted!.minimum])));
-    if (values.size > 1 || (key === "oda" && fixed.length > 0 && fixed.length < candidates.length)) {
+    const unresolvedAmount = terms.some(term => term.key === key && !term.extracted && term.cells.some(({value}) => /\d/.test(value)) && !(key === "oda" && term.cells.some(({value}) => /(?:lower\s*limit|chargeable\s*amount)/i.test(value))));
+    if (values.size > 1 || unresolvedAmount || (key === "oda" && fixed.length > 0 && fixed.length < candidates.length)) {
       found.delete(key);
       warnings.add("Conflicting source values for " + key.replace(/_/g, " ") + ". Review all matching rows before publishing.");
     }
@@ -358,6 +419,12 @@ async function xlsxSheets(bytes: Uint8Array): Promise<Array<{ name: string; rows
   if (!sheets.length || sheets.length > 32 || sheets.some(sheet=>!sheet.id || !sheet.name) || new Set(sheets.map(sheet=>sheet.id)).size!==sheets.length) throw new Error(XLSX_LIMIT);
   const shared = entries.get("xl/sharedStrings.xml") ? new TextDecoder().decode(entries.get("xl/sharedStrings.xml")) : "";
   const strings = [...shared.matchAll(/<si[\s\S]*?<\/si>/g)].map(match => xmlText(match[0]));
+  const styles = new TextDecoder().decode(entries.get("xl/styles.xml"));
+  const xfs = styles.match(/<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/i)?.[1] ?? "";
+  // Built-in Excel percentage formats 9 and 10 are unambiguous. Never
+  // guess a custom format or convert a bare decimal from a CSV into a percent.
+  const percentageStyles = [...xfs.matchAll(/<xf\b[^>]*>/gi)].flatMap((match, i) => /\bnumFmtId="(?:9|10)"/i.test(match[0]) ? [i] : []);
+  const percentStyleSet = new Set(percentageStyles);
   let cellCount = 0; const paths = new Set<string>(); const decoded = sheets.flatMap(sheet => {
     const relation = [...rels.matchAll(/<Relationship\b[^>]*>/gi)].find(item => item[0].match(/\bId="([^"]+)"/i)?.[1] === sheet.id);
     const target = relation?.[0].match(/\bTarget="([^"]+)"/i)?.[1] ?? "";
@@ -384,7 +451,9 @@ async function xlsxSheets(bytes: Uint8Array): Promise<Array<{ name: string; rows
         const type = attrs.match(/\bt="([^"]+)"/)?.[1];
         const raw = type === "inlineStr" ? xmlText(content) : content.match(/<v>([\s\S]*?)<\/v>/)?.[1] ?? "";
         if (type === "s" && (!/^\d+$/.test(raw) || !Number.isSafeInteger(Number(raw)) || Number(raw)>=strings.length)) throw new Error(XLSX_LIMIT);
-        cells[index] = type === "s" ? strings[Number(raw)] : raw;
+        const style = Number(attrs.match(/\bs="(\d+)"/)?.[1] ?? -1);
+        const asPercent = (type === undefined || type === "n") && percentStyleSet.has(style) && raw.trim() !== "" && Number.isFinite(Number(raw));
+        cells[index] = type === "s" ? strings[Number(raw)] : asPercent ? String(Number((Number(raw) * 100).toPrecision(15))) + "%" : raw;
       }
       rows[rowIndex] = Array.from(cells, value => value ?? "");
     }
@@ -397,7 +466,16 @@ async function xlsxSheets(bytes: Uint8Array): Promise<Array<{ name: string; rows
 // new tariffs pasted together). Compare them just like separate tabs.
 function matrixCandidates(rows: string[][], accountCode: AccountCode): Array<MatrixRow[] | null> {
   const zones = zonesFor(accountCode);
+  const directionalColumns = (row: string[]) => {
+    const heads = row.map(termLabel);
+    const pick = (aliases: string[]) => { const matches = heads.flatMap((head,i) => aliases.includes(head) ? [i] : []); return matches.length === 1 ? matches[0] : -1; };
+    const origin = pick(["from","source","origin","origin_zone","from_zone","source_zone"]);
+    const destination = pick(["to","destination","destination_zone","to_zone"]);
+    const rate = pick(["rate_per_kg","freight_per_kg","price_per_kg","inr_per_kg","rate_kg"]);
+    return origin >= 0 && destination >= 0 && rate >= 0 ? {origin,destination,rate} : null;
+  };
   const headers = rows.flatMap((row, i) => {
+    if (directionalColumns(row)) return [i];
     const labels = new Set(row.map(cell => cell.trim()));
     const explicitDirectional = /^(?:from|origin|origin_zone|from_zone|from_to|source_zone)$/.test(termLabel(row[0] ?? "")) && (zones.filter(zone=>labels.has(zone)).length>=2 || row.some(cell=>/^(?:destination|destination_zone|to_zone)$/.test(termLabel(cell))));
     if (explicitDirectional) return [i];
@@ -409,7 +487,36 @@ function matrixCandidates(rows: string[][], accountCode: AccountCode): Array<Mat
     const matrix = matrixFromRows(rows, accountCode);
     return matrix ? [matrix] : [];
   }
-  return headers.map((start, i) => matrixFromRows(rows.slice(start, headers[i + 1]), accountCode));
+  return headers.flatMap((start, i) => {
+    const block = rows.slice(start, headers[i + 1]);
+    const columns = directionalColumns(block[0]);
+    if (!columns) return [matrixFromRows(block, accountCode)];
+    const lanes = new Map<string, number>();
+    let claims = 0; let invalid = false;
+    for (const row of block.slice(1)) {
+      const origin = (row[columns.origin] ?? "").trim();
+      const destination = (row[columns.destination] ?? "").trim();
+      const value = (row[columns.rate] ?? "").trim();
+      if (!origin && !destination && !value) continue;
+      // A trailing charge table or source note is not a lane claim. A row
+      // with either known zone is a claim and must be complete and valid.
+      if (!zones.includes(origin) && !zones.includes(destination)) {
+        if (tableColumns(row)) break;
+        if (origin && destination && value) { claims++; invalid = true; }
+        continue;
+      }
+      claims++;
+      const rate = requiredRate(value);
+      if (!zones.includes(origin) || !zones.includes(destination) || rate === null) { invalid = true; continue; }
+      const id = origin + "|" + destination;
+      if (lanes.has(id) && lanes.get(id) !== rate) invalid = true;
+      lanes.set(id,rate);
+    }
+    // Blank long-format templates coexist with real matrices in actual cards.
+    if (!claims) return [];
+    if (invalid || lanes.size !== zones.length * zones.length) return [null];
+    return [zones.flatMap(origin_zone => zones.map(destination_zone => ({origin_zone,destination_zone,rate_per_kg:lanes.get(origin_zone + "|" + destination_zone)!})))];
+  });
 }
 
 async function normalizeSource(file: File, accountCode: AccountCode): Promise<{ rows: MatrixRow[] | null; status: "normalized" | "manual_review" | "failed"; sourceReview?: SourceReview; issue?: string }> {
@@ -424,7 +531,7 @@ async function normalizeSource(file: File, accountCode: AccountCode): Promise<{ 
     // A duplicate matrix tab is harmless; conflicting matrices need human
     // disambiguation instead of publishing whichever tab happened to be first.
     if (matrices.length > 1 && (!matrix || matrices.some(candidate => !candidate || candidate.some((row, i) => Math.abs(row.rate_per_kg - matrix[i].rate_per_kg) > 1e-8)))) return { rows: null, status: "failed", issue: MATRIX_CONFLICT };
-    if (!matrix) return { rows: null, status: "failed" };
+    if (!matrix) return { rows: null, status: "failed", issue: "No complete supported directional lane matrix was found. A single-origin, unknown zone scheme, blank lane or incomplete card needs manual review; no origin or rate will be invented." };
     return { rows: matrix, status: "normalized", sourceReview: reviewTerms(sheets) };
   } catch (error) {
     return { rows: null, status: "failed", ...(error instanceof Error && [MATRIX_CONFLICT,XLSX_LIMIT].includes(error.message) ? { issue: error.message } : {}) };

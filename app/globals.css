@@ -348,3 +348,52 @@ tbody tr:last-child td { border-bottom: 0; }
   }
   .animate-siren-sweep { display: none; }
 }
+
+/* Master operational screens: readable controls, no arbitrary data or auth changes.
+   Keep desktop matrices dense; small layouts use an explicit local scroll region. */
+.master-operational-content [role="region"][tabindex="0"]:focus-visible,
+.master-pricing-workspace [role="region"][tabindex="0"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+.master-operational-content fieldset,
+.master-pricing-workspace fieldset { min-inline-size: 0; }
+.master-operational-content [class~="text-[10px]"],
+.master-operational-content [class~="text-[11px]"],
+.master-operational-content [class~="text-[9px]"] {
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+}
+
+@media (max-width: 767px) {
+  .master-operational-header > button[aria-label^="Search"] {
+    flex: 0 0 44px;
+    min-width: 44px;
+    padding-inline: 0;
+  }
+  .master-operational-header > button[aria-label^="Search"] :is(span,kbd) { display: none; }
+  .master-operational-content :is(.text-xs,[class~="text-[9px]"],[class~="text-[10px]"],[class~="text-[11px]"]),
+  .master-pricing-workspace .text-xs {
+    font-size: 0.875rem;
+    line-height: 1.35rem;
+  }
+  .master-operational-content :is(button,summary),
+  .master-pricing-workspace :is(button,summary),
+  [data-mobile="true"] :is(button,a[data-sidebar="menu-button"]) {
+    min-block-size: 44px;
+  }
+  .master-operational-content :is(button[aria-label],button:has(> svg:only-child)),
+  [data-mobile="true"] button[aria-label] { min-inline-size: 44px; }
+  .master-operational-content :is(input:not([type="checkbox"],[type="radio"],[type="file"],[type="hidden"]), select, textarea),
+  .master-pricing-workspace :is(input:not([type="checkbox"],[type="radio"],[type="file"],[type="hidden"]), select, textarea) {
+    min-block-size: 44px;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+    font-size: 1rem;
+  }
+  .master-operational-content label:has(>input:is([type="checkbox"],[type="radio"])),
+  .master-pricing-workspace label:has(>input:is([type="checkbox"],[type="radio"])) { min-block-size: 44px; align-items: center; }
+  .master-pricing-workspace :is(section,details,[role="region"]) { min-inline-size: 0; max-inline-size: 100%; }
+  .master-pricing-workspace table { font-size: 0.875rem; }
+  .master-pricing-workspace [role="region"] { scrollbar-gutter: stable; }
+}

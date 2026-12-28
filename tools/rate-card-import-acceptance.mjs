@@ -85,6 +85,30 @@ const labeled = await upload(reorderedMatrix, { preview: true, account: "other" 
 assert.equal(labeled.status, 200);
 assert.equal(labeled.body.preview.laneCount, 256);
 assert.equal(labeled.body.preview.rows.find(r => r.origin_zone === "N1" && r.destination_zone === "N2").rate_per_kg, 11, "align to the explicit column label, not its position");
+// A complete known matrix is not authoritative if a workbook also claims
+// extra origin or destination rates that this courier schema cannot represent.
+const standardRows = reorderedMatrix.split("\n");
+const extraOrigin = standardRows.concat(["N5," + standard.map(() => "99").join(",")]).join("\n");
+const extraDestination = standardRows.map((row, i) => row + (i === 0 ? ",N5" : ",99")).join("\n");
+const expandedBoth = extraDestination + "\nN5," + standard.map(() => "99").join(",") + ",99";
+const unknownNamedDestination = standardRows.map((row, i) => row + (i === 0 ? ",Remote North" : ",99")).join("\n");
+const legacyExpanded = matrix().split("\n").map((row, i) => row + (i === 0 ? ",N5" : ",99")).join("\n");
+const partialExtraDestination = standardRows.map((row, i) => row + (i === 0 ? ",N5" : i === 1 ? ",99" : ",")).join("\n");
+for (const [account, invalidCard] of [
+  ["SYNTHETIC-NEW-COURIER",extraOrigin],["SYNTHETIC-NEW-COURIER",extraDestination],
+  ["SYNTHETIC-NEW-COURIER",expandedBoth],["SYNTHETIC-NEW-COURIER",unknownNamedDestination],
+  ["SYNTHETIC-NEW-COURIER",partialExtraDestination],["04",legacyExpanded],
+]) {
+  for (const preview of [true,false]) {
+    const r=await upload(invalidCard,{preview,account});
+    assert.equal(r.status,400,"unrepresentable zone must not be dropped");
+    assert.match(r.body.error,/conflicting or incomplete rate matrices/i);
+  }
+}
+assert.equal(writes.length,0,"extra-zone cards never create a source object or publish rates");
+const blankExtraZone = standardRows.map((row,i)=>row+(i===0?",N5":",")).join("\n");
+assert.equal((await upload(blankExtraZone,{preview:true,account:"ARBITRARY"})).status,400);
+assert.equal((await upload(reorderedMatrix+"\nN5,99",{preview:true,account:"ARBITRARY"})).status,400);
 const duplicateHeader = reorderedMatrix.replace("From,NE2,NE1", "From,NE2,NE2");
 assert.equal((await upload(duplicateHeader, { preview: true, account: "other" })).status, 400);
 
@@ -212,6 +236,9 @@ const standardXlsx=await xlsxPreview(bookEntries([sheetXml(reorderedMatrix)]),"o
 assert.equal(standardXlsx.status,200);assert.equal(standardXlsx.body.preview.laneCount,256);assert.equal(standardXlsx.body.preview.rows.find(row=>row.origin_zone==="N1"&&row.destination_zone==="N2").rate_per_kg,11);
 assert.equal((await xlsxPreview(bookEntries([normalSheet,null]))).status,400,"missing worksheet must not be silently dropped");
 assert.equal((await xlsxPreview(bookEntries([normalSheet,sheetXml("From,N1,N2\nN1,99,99")]))).status,400,"partial matrix on a separate sheet fails closed");
+for(const invalidCard of [extraOrigin,extraDestination,expandedBoth,unknownNamedDestination,partialExtraDestination,blankExtraZone]){
+  assert.equal((await xlsxPreview(bookEntries([sheetXml(invalidCard)]),"other")).status,400,"XLSX extra zone must fail closed");
+}
 const duplicatedCell=normalSheet.replace('</row>','<c r="B1" t="inlineStr"><is><t>N2</t></is></c></row>');
 assert.equal((await xlsxPreview(bookEntries([duplicatedCell]))).status,400,"duplicate cell references are corrupt");
 const formula=normalSheet.replace(/<c r="B2"[^>]*>[\s\S]*?<\/c>/,'<c r="B2"><f>10+10</f><v>20</v></c>');
@@ -251,6 +278,11 @@ assert.equal(indexed.status, 200);
 assert.equal(indexed.body.preview.laneCount, 256);
 assert.equal(indexed.body.preview.rows.find(r => r.origin_zone === "N1" && r.destination_zone === "N2").rate_per_kg, 101);
 assert.equal(indexed.body.preview.sourceReview.terms.find(row => row.key === "fuel").extracted.amount, 15);
+for (const preview of [true,false]){
+  assert.equal((await numericUpload(numericRows.concat("16,"+standard.map(()=>99).join(",")),preview)).status,400);
+  assert.equal((await upload([numericHeader+",16",...numericRows.map(row=>row+",99")].join("\n"),{preview,account:"other"})).status,400);
+  assert.equal((await upload([numericHeader+",16",...numericRows].join("\n"),{preview,account:"other"})).status,400);
+}
 const alteredIndex = numericRows[4].split(",");
 alteredIndex[2] = "999";
 for (const preview of [true, false]) {

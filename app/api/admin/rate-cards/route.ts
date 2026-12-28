@@ -52,6 +52,25 @@ const MATRIX_CONFLICT = "This file contains conflicting or incomplete rate matri
 
 function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[] | null {
   const zones = zonesFor(accountCode);
+  const fullRateRow = (row: string[], indexes: number[]) =>
+    indexes.every(index => requiredRate(row[index]) !== null);
+  const looksLikeZone = (value: string) => /^(?:[a-z]{1,5}\d+|[newsc]{1,2}|central|zone\s*[a-z0-9]+)$/i.test(value);
+  // Additional ambiguous numeric columns cannot be discarded simply because
+  // the required zones are all present. A charge table beside the matrix is
+  // still supported if it is not a full extra lane column.
+  const assertNoExtraColumns = (data: string[][], header: string[] | undefined, indexes: number[]) => {
+    const width = Math.max(header?.length ?? 0, ...data.map(row => row.length));
+    const known = new Set([0, ...indexes]);
+    for (let i = 1; i < width; i++) {
+      if (known.has(i)) continue;
+      const populated = data.filter(row => requiredRate(row[i]) !== null).length;
+      const label = (header?.[i] ?? "").trim();
+      const explicitZone = looksLikeZone(label) || (header && !header[0]?.trim() && /^\d+$/.test(label));
+      if (explicitZone || (data.length === zones.length && populated === data.length)) {
+        throw new Error(MATRIX_CONFLICT);
+      }
+    }
+  };
   // Explicit destination labels take precedence over positional formats.
   const headerIndex = rows.findIndex((row) => zones.filter((zone) => row.some((cell) => cell.trim() === zone)).length >= Math.min(3, zones.length));
   // Positional B2B matrices use decimal origin indexes in the standard
@@ -71,6 +90,12 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
       indexedRows.set(origin, rates as number[]);
     }
     if (indexedRows.size === zones.length) {
+      const indexes = zones.map((_, i) => i + 1);
+      const data = rows.filter(row => /^\d+$/.test(row[0]?.trim() ?? "") && fullRateRow(row, indexes));
+      if (data.some(row => Number(row[0]) >= zones.length)) throw new Error(MATRIX_CONFLICT);
+      const byIndex = new Map(data.map(row => [Number(row[0]), row]));
+      const numericHeader = rows.find(row => !row[0]?.trim() && indexes.every((i, j) => row[i]?.trim() === String(j)));
+      assertNoExtraColumns([...byIndex.values()], numericHeader, indexes);
       return zones.flatMap((origin, rowIndex) => zones.map((destination, columnIndex) => ({
         origin_zone: origin,
         destination_zone: destination,
@@ -90,6 +115,11 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
       unlabelledDestinationRows.set(origin, rates as number[]);
     }
     if (unlabelledDestinationRows.size === zones.length) {
+      const indexes = zones.map((_, i) => i + 1);
+      const numericClaims = rows.filter(row => row[0]?.trim() && fullRateRow(row, indexes));
+      if (numericClaims.some(row => !zones.includes(row[0].trim()))) throw new Error(MATRIX_CONFLICT);
+      const byOrigin = new Map(numericClaims.map(row => [row[0].trim(), row]));
+      assertNoExtraColumns([...byOrigin.values()], undefined, indexes);
       return zones.flatMap(origin => zones.map((destination, columnIndex) => ({
         origin_zone: origin,
         destination_zone: destination,
@@ -111,7 +141,12 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
   const matrixRows = new Map<string, string[]>();
   for (const row of rows.slice(headerIndex + 1)) {
     const origin = row[0]?.trim();
-    if (!origin || !zones.includes(origin)) continue;
+    if (!origin || !zones.includes(origin)) {
+      // A complete numeric row attributed to an unrecognized origin is
+      // evidence of an unsupported or ambiguous zone schema, not a note.
+      if (origin && (fullRateRow(row, [...columns.values()]) || (looksLikeZone(origin) && [...columns.values()].some(index => requiredRate(row[index]) !== null)))) throw new Error(MATRIX_CONFLICT);
+      continue;
+    }
     const prior = matrixRows.get(origin);
     if (prior) {
       const repeatedRates = zones.map(zone => requiredRate(row[columns.get(zone)!]));
@@ -124,6 +159,7 @@ function matrixFromRows(rows: string[][], accountCode: AccountCode): MatrixRow[]
     }
   }
   if (matrixRows.size !== zones.length) return null;
+  assertNoExtraColumns([...matrixRows.values()], header, [...columns.values()]);
   for (const origin of zones) {
     const row = matrixRows.get(origin);
     if (!row) return null;

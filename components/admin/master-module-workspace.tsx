@@ -1,4 +1,5 @@
 "use client";
+import ApiAccessReview from "@/components/admin/api-access-review";
 import { clientLabelById } from "@/lib/client-identity";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -730,6 +731,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
     <section className="grid gap-3 sm:grid-cols-3">{metrics(module.href, clients, rows, ticketMetrics).map((item) => <Metric key={item.label} {...item} />)}</section>
     {(module.href === "/employee-activity" || module.href === "/clients/activity") && <p className="-mt-3 text-xs text-muted-foreground">Showing {rows.length.toLocaleString("en-IN")} of {activityTotal === null ? "an unknown total" : `${activityTotal.toLocaleString("en-IN")} events`}. Scroll to load older events; export includes loaded records only.</p>}
     {financeRoute && <p className="-mt-3 text-xs text-muted-foreground">Showing {rows.length.toLocaleString("en-IN")} of {financeTotal === null ? "an unknown total" : `${financeTotal.toLocaleString("en-IN")} records`}{financeHasMore ? ". Scroll to load more; export includes loaded records only." : ". Export includes currently loaded records only."}</p>}
+    {integrationWorkspace && <ApiAccessReview clients={clients} />}
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs">{integrationWorkspace ? <div className="shrink-0 space-y-3 border-b border-border/70 p-3">
       <div className="flex flex-wrap items-center gap-2">
         {([["keys","API credentials"],["webhooks","Webhook events"],["requests","Provider requests"]] as const).map(([kind,label]) => <button key={kind} type="button" aria-pressed={integrationKind === kind} onClick={() => { if(kind===integrationKind)return; resetIntegrationPage(); setQuery(""); setIntegrationSearch(""); setIntegrationClient(""); setIntegrationStatus(""); setIntegrationKind(kind); }} className={cn("rounded-md border px-3 py-2 text-xs font-semibold",integrationKind===kind && "bg-primary text-primary-foreground")}>{label}</button>)}

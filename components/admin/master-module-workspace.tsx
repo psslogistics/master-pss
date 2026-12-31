@@ -316,10 +316,10 @@ export default function MasterModuleWorkspace({ module }: Props) {
               ? pssApi<{ data: Array<Record<string, unknown>>; pagination?: { total?: number; next_offset?: number; has_more?: boolean; status_counts?: Record<string, number> } }>("/v1/tickets?limit=100&offset=0").then((result) => { const counts = result.pagination?.status_counts ?? {}; if (active) { setTicketMetrics({ total: typeof result.pagination?.total === "number" ? result.pagination.total : null, open: typeof counts.open === "number" ? counts.open : null, attention: typeof counts.attention === "number" ? counts.attention : null }); setTicketOffset(Number(result.pagination?.next_offset ?? result.data?.length ?? 0)); setTicketHasMore(Boolean(result.pagination?.has_more)); } return recordRows(result.data ?? []); })
               : module.href === "/integrations/couriers"
       ? Promise.all([
-          pssApi<{ data: Record<string, { configured?: boolean; enabled?: boolean; health?: string; last_error_code?: string | null; last_checked_at?: string | null; capabilities?: string[]; activation_blockers?: string[] }> }>("/v1/provider-capabilities"),
+          pssApi<{ data: Record<string, { configured?: boolean; enabled?: boolean; health?: string; last_error_code?: string | null; last_checked_at?: string | null; capabilities?: string[]; activation_blockers?: string[]; connection_test_ready?:boolean; tracking_account?:string|null }> }>("/v1/provider-capabilities"),
         pssApi<{ data: Array<{ id: string; provider: string; account_name: string; account_type: string; client_id?: string | null; status: string; activation_status?: string; available_for_clients?: number; booking_enabled?: number; tracking_enabled?: number; quotes_enabled?: number; health_status?: string }> }>("/v1/provider-accounts"),
       ]).then(([capabilities, accounts]) => [
-        ...Object.entries(capabilities.data).map(([provider, value]) => ({ id: provider, raw: { enabled: value.enabled === true, blockers: value.activation_blockers ?? [], operations: value.capabilities ?? [] }, title: provider[0].toUpperCase() + provider.slice(1), detail: `${(value.capabilities ?? []).join(" · ") || "No enabled capabilities"}${value.health && value.health !== "unknown" ? ` · ${value.health}` : ""}`, status: value.health === "degraded" ? "Degraded" : value.health === "pending" ? "Checking" : value.enabled ? "Enabled" : value.configured ? "Configured, disabled" : "Disabled", meta: value.last_error_code ? `Recent provider error ${value.last_error_code}` : value.last_checked_at ? `Last checked ${value.last_checked_at}` : value.enabled ? "Ready for provider calls" : (value.activation_blockers ?? ["provider_calls_disabled"]).join(" · ") })),
+        ...Object.entries(capabilities.data).map(([provider, value]) => ({ id: provider, raw: { enabled: value.enabled === true, blockers: value.activation_blockers ?? [], testReady:value.connection_test_ready===true, testAccount:value.tracking_account, operations: value.capabilities ?? [] }, title: provider[0].toUpperCase() + provider.slice(1), detail: `${(value.capabilities ?? []).join(" · ") || "No enabled capabilities"}${value.health && value.health !== "unknown" ? ` · ${value.health}` : ""}`, status: value.health === "degraded" ? "Degraded" : value.health === "pending" ? "Checking" : value.enabled ? "Enabled" : value.configured ? "Configured, disabled" : "Disabled", meta: value.last_error_code ? `Recent provider error ${value.last_error_code}` : value.last_checked_at ? `Last checked ${value.last_checked_at}` : value.enabled ? "Ready for provider calls" : (value.activation_blockers ?? ["provider_calls_disabled"]).join(" · ") })),
         ...accounts.data.map((account) => ({ id: `account-${account.id}`, raw: { provider: account.provider }, title: `${account.provider} · ${account.account_name}`, detail: `${account.account_type} · ${account.client_id ?? "Shared account"}`, status: account.activation_status ?? account.status, meta: `Booking ${account.booking_enabled === 1 ? "enabled" : "off"} · Client access ${account.available_for_clients === 1 ? "enabled" : "off"} · Health ${account.health_status ?? "unknown"}` })),
       ])
       : module.href === "/system/security-sessions"
@@ -867,6 +867,25 @@ function filterAssignments(rows: CourierAccessRow[], search: string) {
   });
 }
 
+function TrackonConnectionTest({account}:{account:string}) {
+  const [state,setState]=useState<"idle"|"waiting"|"matched"|"failed">("idle");
+  const run=async()=>{
+    if(state==="waiting")return;
+    setState("waiting");
+    try{
+      const result=await pssApi<{data:{account:string;matched:boolean}}>("/v1/trackon/connection-test",{method:"POST"});
+      setState(result?.data?.account===account && result.data.matched===true ? "matched":"failed");
+    }catch{setState("failed");}
+  };
+  return <div className="mt-3 space-y-2 border-t border-border pt-3">
+    <p>Check the preapproved waybill for {account}. This contacts Trackon without booking or changing a shipment.</p>
+    <button type="button" className="rounded-lg border border-border px-3 py-2 font-semibold disabled:opacity-50" disabled={state==="waiting"} onClick={run}>
+      {state==="waiting"?"Checking…":"Test tracking connection"}
+    </button>
+    <p role="status">{state==="matched"?"Waybill matched. This test does not enable tracking or booking.":state==="failed"?"Could not verify the waybill. Check the account setup before retrying. Limit: once per minute.":""}</p>
+  </div>;
+}
+
 function CarrierReadiness({rows, loading, error, onRetry}: {rows: Row[]; loading: boolean; error: string | null; onRetry(): void}) {
   if (loading) return <p role="status">Checking carrier connections…</p>;
   if (error) return <div role="alert">Could not verify carrier connections. <button type="button" className="underline" onClick={onRetry}>Retry</button></div>;
@@ -882,8 +901,9 @@ function CarrierReadiness({rows, loading, error, onRetry}: {rows: Row[]; loading
         <p className="mt-2">{accounts.length ? accounts.map(row => row.title).join(", ") : "No account in loaded records"}</p>
         <p className="mt-1">{operations.length ? "Provider operations: " + operations.join(", ").replaceAll("_", " ") : "No provider operations confirmed"}</p>
         {!enabled && <p className="mt-2 text-muted-foreground">{provider === "trackon"
-          ? "Confirm the HTTPS tracking endpoint, account credentials, scan time zone and a test AWB before enabling sync."
+          ? "Tracking sync is off. Verify an approved waybill and the scan time zone first. Booking, labels and pickup remain separate."
           : "Verify the sandbox app, IP allowlisting and carrier approval before enabling serviceability."}</p>}
+        {provider==="trackon" && state?.raw?.testReady===true && typeof state.raw.testAccount==="string" && state.raw.testAccount && <TrackonConnectionTest key={state.raw.testAccount} account={state.raw.testAccount}/>}
         {blockers.length > 0 && <details className="mt-2"><summary className="cursor-pointer">Activation checks</summary><ul className="list-disc space-y-1 pl-5">{blockers.map((blocker:string) => <li key={blocker}>{blocker.replaceAll("_"," ")}</li>)}</ul></details>}
       </article>;
     })}

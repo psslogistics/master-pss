@@ -1,0 +1,44 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
+import {createRequire} from "node:module";
+import ts from "typescript";
+import React from "react";
+import {renderToStaticMarkup} from "react-dom/server";
+
+const source = readFileSync(new URL("../components/admin/master-module-workspace.tsx",import.meta.url),"utf8");
+const start=source.indexOf("function filterAssignments("), end=source.indexOf("function ActionModal(",start);
+assert.ok(start>0 && end>start);
+const code='const cn=(...a)=>a.join(" ");const StatusBadge=({children})=><span>{children}</span>;'+source.slice(start,end)+"\nexport {filterAssignments,CarrierReadiness,CourierAccessTable};";
+const mod={exports:{}};
+const compiled=ts.transpileModule(code,{compilerOptions:{jsx:ts.JsxEmit.ReactJSX,module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2020},fileName:"test.tsx"}).outputText;
+new Function("require","module","exports",compiled)(createRequire(import.meta.url),mod,mod.exports);
+const {filterAssignments,CarrierReadiness,CourierAccessTable}=mod.exports;
+const render=(component,props)=>renderToStaticMarkup(React.createElement(component,props));
+const trackon={id:"01",account_name:"D22808",provider:"trackon",clientId:"tenant-A",clientName:"Demo North",enabled:true,policy_exists:true,eligible_for_tracking:true,eligible_for_booking:false,eligible_for_quotes:false,blockers:["trackon_booking_not_verified"]};
+const rivigo={...trackon,id:"02",provider:"rivigo",account_name:"South Hub",eligible_for_tracking:false,blockers:["disabled_by_go_live_gate"]};
+test("filter locates exact client and carrier context",()=>{
+ const rows=[trackon,rivigo];
+ assert.deepEqual(filterAssignments(rows,"  NORTH   trackon   D22808 "),[trackon]);
+ assert.deepEqual(filterAssignments(rows,"rivigo tenant-A"),[rivigo]);
+ assert.deepEqual(filterAssignments(rows,"rivigo D22808"),[]);
+ assert.deepEqual(filterAssignments(rows,""),rows);
+});
+test("ON assignment is not booking approval or a rate card",()=>{
+ const out=render(CourierAccessTable,{rows:[trackon,rivigo]});
+ assert.match(out,/Tracking: Available/);assert.match(out,/Tracking: Unavailable/);
+ assert.equal(out.match(/Booking blocked/g).length,2);assert.doesNotMatch(out,/Booking ready|Quotes: Available/);
+ assert.match(out,/trackon booking not verified/);
+});
+test("carrier listed without binding is not ready, tracking does not imply booking",()=>{
+ const out=render(CarrierReadiness,{rows:[{id:"trackon",status:"Enabled",raw:{enabled:true,operations:["tracking"]}},{id:"account-01",title:"Trackon D22808",raw:{provider:"trackon"}},{id:"rivigo",status:"Disabled",raw:{enabled:false,operations:["shipment_creation"],blockers:["disabled_by_go_live_gate"]}}]});
+ assert.match(out,/Trackon D22808/);assert.match(out,/Provider operations: tracking/);
+ assert.match(out,/No account in loaded records/);assert.doesNotMatch(out,/shipment.creation/);
+ assert.match(out,/disabled by go live gate/);
+});
+test("connection loading, failure and absent status do not show stale enables",()=>{
+ const rows=[{id:"trackon",status:"Enabled",raw:{enabled:true,operations:["tracking"]}}];
+ assert.match(render(CarrierReadiness,{rows,error:"down"}),/Could not verify/);
+ assert.doesNotMatch(render(CarrierReadiness,{rows,loading:true}),/Enabled/);
+ assert.match(render(CarrierReadiness,{rows:[]}),/Status unavailable/);
+});

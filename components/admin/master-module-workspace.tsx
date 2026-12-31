@@ -181,6 +181,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
     setIntegrationNext(null); setSelectedId(null); setLiveRows([]);
   }
   const [actionInFlight, setActionInFlight] = useState(false);
+  const [courierSearch, setCourierSearch] = useState("");
   const [courierAccessRows, setCourierAccessRows] = useState<CourierAccessRow[]>([]);
   const [courierAccessLoading, setCourierAccessLoading] = useState(false);
   const [courierAccessError, setCourierAccessError] = useState<string | null>(null);
@@ -318,8 +319,8 @@ export default function MasterModuleWorkspace({ module }: Props) {
           pssApi<{ data: Record<string, { configured?: boolean; enabled?: boolean; health?: string; last_error_code?: string | null; last_checked_at?: string | null; capabilities?: string[]; activation_blockers?: string[] }> }>("/v1/provider-capabilities"),
         pssApi<{ data: Array<{ id: string; provider: string; account_name: string; account_type: string; client_id?: string | null; status: string; activation_status?: string; available_for_clients?: number; booking_enabled?: number; tracking_enabled?: number; quotes_enabled?: number; health_status?: string }> }>("/v1/provider-accounts"),
       ]).then(([capabilities, accounts]) => [
-        ...Object.entries(capabilities.data).map(([provider, value]) => ({ id: provider, title: provider[0].toUpperCase() + provider.slice(1), detail: `${(value.capabilities ?? []).join(" · ") || "No enabled capabilities"}${value.health && value.health !== "unknown" ? ` · ${value.health}` : ""}`, status: value.health === "degraded" ? "Degraded" : value.health === "pending" ? "Checking" : value.enabled ? "Enabled" : value.configured ? "Configured, disabled" : "Disabled", meta: value.last_error_code ? `Recent provider error ${value.last_error_code}` : value.last_checked_at ? `Last checked ${value.last_checked_at}` : value.enabled ? "Ready for provider calls" : (value.activation_blockers ?? ["provider_calls_disabled"]).join(" · ") })),
-        ...accounts.data.map((account) => ({ id: `account-${account.id}`, title: `${account.provider} · ${account.account_name}`, detail: `${account.account_type} · ${account.client_id ?? "Shared account"}`, status: account.activation_status ?? account.status, meta: `Booking ${account.booking_enabled === 1 ? "enabled" : "off"} · Client access ${account.available_for_clients === 1 ? "enabled" : "off"} · Health ${account.health_status ?? "unknown"}` })),
+        ...Object.entries(capabilities.data).map(([provider, value]) => ({ id: provider, raw: { enabled: value.enabled === true, blockers: value.activation_blockers ?? [], operations: value.capabilities ?? [] }, title: provider[0].toUpperCase() + provider.slice(1), detail: `${(value.capabilities ?? []).join(" · ") || "No enabled capabilities"}${value.health && value.health !== "unknown" ? ` · ${value.health}` : ""}`, status: value.health === "degraded" ? "Degraded" : value.health === "pending" ? "Checking" : value.enabled ? "Enabled" : value.configured ? "Configured, disabled" : "Disabled", meta: value.last_error_code ? `Recent provider error ${value.last_error_code}` : value.last_checked_at ? `Last checked ${value.last_checked_at}` : value.enabled ? "Ready for provider calls" : (value.activation_blockers ?? ["provider_calls_disabled"]).join(" · ") })),
+        ...accounts.data.map((account) => ({ id: `account-${account.id}`, raw: { provider: account.provider }, title: `${account.provider} · ${account.account_name}`, detail: `${account.account_type} · ${account.client_id ?? "Shared account"}`, status: account.activation_status ?? account.status, meta: `Booking ${account.booking_enabled === 1 ? "enabled" : "off"} · Client access ${account.available_for_clients === 1 ? "enabled" : "off"} · Health ${account.health_status ?? "unknown"}` })),
       ])
       : module.href === "/system/security-sessions"
         ? pssApi<{ data: Array<Record<string, unknown>> }>("/v1/security/sessions").then((result) => (result.data ?? []).map((item) => ({ id: String(item.id), title: item.current ? "Current Supabase session" : "Security session", detail: `User ${String(item.user_id ?? "")}`, status: String(item.status ?? "active"), meta: String(item.last_seen_at ?? "") })))
@@ -465,10 +466,20 @@ export default function MasterModuleWorkspace({ module }: Props) {
       queueMicrotask(() => { if (active) { setCourierAccessRows([]); setCourierAccessLoading(false); } });
       return () => { active = false; };
     }
-    void Promise.all(clients.map(async (client) => {
-      const result = await pssApi<{ data: CourierPolicy[] }>(`/v1/provider-account-policies?client_id=${encodeURIComponent(client.id)}`);
-      return (result.data ?? []).map((policy) => ({ ...policy, clientId: client.id, clientName: clientName(client.id,clients) }));
-    }))
+    // Keep the provider-policy queue bounded as the client list grows.
+    const queue = clients.values();
+    async function readAssignments() {
+      const group: CourierAccessRow[] = [];
+      for (const client of queue) {
+        if (!active) break;
+        const result = await pssApi<{ data: CourierPolicy[] }>(`/v1/provider-account-policies?client_id=${encodeURIComponent(client.id)}`);
+        for (const policy of result.data ?? []) {
+          group.push({ ...policy, clientId: client.id, clientName: clientName(client.id, clients) });
+        }
+      }
+      return group;
+    }
+    void Promise.all(Array.from({ length: Math.min(4, clients.length) }, readAssignments))
       .then((groups) => {
         if (!active) return;
         setCourierAccessRows(groups.flat().sort((a, b) => `${a.clientName} ${a.provider} ${a.account_name}`.localeCompare(`${b.clientName} ${b.provider} ${b.account_name}`)));
@@ -522,7 +533,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
           notes: row.notes ?? null,
         }),
       });
-      setNotice(`${row.enabled ? "Disabled" : "Enabled"} ${row.provider} · ${row.account_name} for ${row.clientName}.`);
+      setNotice(`${row.enabled ? "Disabled" : "Enabled"} client policy only. Check service readiness for ${row.provider} · ${row.account_name} for ${row.clientName}.`);
       setRefreshKey((value) => value + 1);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : "Courier access could not be updated.");
@@ -668,7 +679,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
           await pssApi(`/v1/provider-account-policies/${encodeURIComponent(form.accountId)}`, { method: "PUT", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ client_id: form.client, enabled: form.enabled !== "false", priority: Number(form.priority || 100), confidence_score: Number(form.confidence || 0), rate_card_id: form.rateCardId || null, notes: form.notes || null }) });
           setNotice("Courier account policy saved for this client. Client booking and quote selection will respect it.");
         } else {
-          const result = await pssApi<{ data: { id: string } }>("/v1/provider-accounts", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ provider: form.provider, account_name: form.accountName, account_type: form.accountType || "production", credential_secret_name: form.secretName, client_id: form.client || undefined, capabilities: (form.capabilities || "tracking").split(",").map((value) => value.trim()).filter(Boolean) }) }); setNotice(`Provider account binding ${result.data.id} created in production.`);
+          const result = await pssApi<{ data: { id: string } }>("/v1/provider-accounts", { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ provider: form.provider, account_name: form.accountName, account_type: form.accountType || "production", credential_secret_name: form.secretName, client_id: form.client || undefined, capabilities: (form.capabilities || "tracking").split(",").map((value) => value.trim()).filter(Boolean) }) }); setNotice(`Account binding ${result.data.id} saved. Verification is pending; no live services were enabled.`);
         }
         setRefreshKey((value) => value + 1);
       } catch (error) { setNotice(error instanceof Error ? error.message : "Unable to save the courier configuration."); }
@@ -713,7 +724,11 @@ export default function MasterModuleWorkspace({ module }: Props) {
     return <div className="flex min-h-full w-full flex-col gap-5">
       <header className="flex flex-col gap-4 border-b border-border/70 pb-5 xl:flex-row xl:items-end xl:justify-between"><div className="flex items-start gap-3"><div className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary"><ModuleIcon href={module.href} /></div><div><p className="text-xs font-bold uppercase tracking-[0.16em] text-primary">{meta.eyebrow}</p><h1 className="mt-1 text-2xl font-semibold tracking-[-0.035em]">{module.label}</h1><p className="mt-1 max-w-3xl text-xs leading-5 text-muted-foreground">Manage which courier account each client may use for quotes, bookings, and tracking.</p></div></div><div className="flex flex-wrap items-center gap-2"><StatusBadge tone="positive">Live API workspace</StatusBadge><button onClick={primaryAction} className="inline-flex h-9 items-center gap-2 rounded-lg border border-border bg-card px-3 text-xs font-semibold text-foreground shadow-sm hover:bg-muted"><Plus className="size-3.5" />Create provider account</button></div></header>
       {notice && <button onClick={() => setNotice(null)} className="flex w-full items-center justify-between rounded-lg border border-primary/20 bg-primary/5 px-3 py-2 text-left text-xs text-primary"><span>{notice}</span><X className="size-4" /></button>}
-      <CourierAccessTable rows={courierAccessRows} loading={courierAccessLoading} error={courierAccessError} actionInFlight={actionInFlight} onToggle={(row) => void toggleCourierAccess(row)} onRetry={() => setRefreshKey((value) => value + 1)} />
+      <CarrierReadiness rows={liveRows} error={liveRowsError} loading={liveRowsLoading} onRetry={() => setRefreshKey((value) => value + 1)} />
+      <label className="grid gap-1 text-xs font-semibold">Find a client, courier or account
+        <input type="search" value={courierSearch} onChange={(event) => setCourierSearch(event.target.value)} placeholder="e.g. Trackon, D22808 or Rivigo" className={inputClass} />
+      </label>
+      <CourierAccessTable rows={filterAssignments(courierAccessRows, courierSearch)} loading={courierAccessLoading} error={courierAccessError} actionInFlight={actionInFlight} onToggle={(row) => void toggleCourierAccess(row)} onRetry={() => setRefreshKey((value) => value + 1)} />
       <ActionModal module={module} open={Boolean(modal)} action={modal} form={form} setValue={setValue} onClose={() => setModal(null)} onSubmit={submit} clients={clients} employees={employees} courierOptions={courierOptions.map((provider) => provider[0].toUpperCase() + provider.slice(1))} />
     </div>;
   }
@@ -844,10 +859,44 @@ function DetailPanel({ module, row, replyAttempts, onAction, onEdit,onRefresh }:
 function Info({ label, value }: { label: string; value: string }) { return <div className="min-w-0 rounded-lg bg-muted/40 p-3"><p className="text-xs font-semibold text-muted-foreground">{label}</p><p className="mt-1 text-sm font-medium [overflow-wrap:anywhere]">{value}</p></div>; }
 function ShipmentIdentifierGrid({ raw }: { raw: Record<string, unknown> }) { const value = (key: string) => { const result = String(raw[key] ?? "").trim(); return result || "Not available"; }; const awb = value("master_awb") !== "Not available" ? value("master_awb") : value("tracking_number") !== "Not available" ? value("tracking_number") : value("provider_reference"); return <div className="grid grid-cols-2 gap-2 sm:grid-cols-3"><Info label="Shipment record" value={value("id")} /><Info label="LR / LRN" value={value("lr_number")} /><Info label="AWB / waybill" value={awb} /><Info label="Invoice number" value={value("invoice_number")} /><Info label="Pickup reference" value={value("pickup_reference")} /><Info label="Provider booking ID" value={value("provider_booking_id")} /></div>; }
 
+function filterAssignments(rows: CourierAccessRow[], search: string) {
+  const terms = search.toLowerCase().split(/\s+/).filter(Boolean);
+  return rows.filter(row => {
+    const key = [row.provider, row.account_name, row.clientName, row.clientId, row.id].join(" ").toLowerCase();
+    return terms.every(term => key.includes(term));
+  });
+}
+
+function CarrierReadiness({rows, loading, error, onRetry}: {rows: Row[]; loading: boolean; error: string | null; onRetry(): void}) {
+  if (loading) return <p role="status">Checking carrier connections…</p>;
+  if (error) return <div role="alert">Could not verify carrier connections. <button type="button" className="underline" onClick={onRetry}>Retry</button></div>;
+  return <section aria-label="Carrier connections" className="grid gap-3 sm:grid-cols-2">
+    {["trackon", "rivigo"].map(provider => {
+      const state = rows.find(row => row.id === provider);
+      const accounts = rows.filter(row => row.id.startsWith("account-") && row.raw?.provider === provider);
+      const enabled = state?.raw?.enabled === true;
+      const blockers = Array.isArray(state?.raw?.blockers) ? state.raw.blockers : [];
+      const operations = enabled && Array.isArray(state?.raw?.operations) ? state.raw.operations : [];
+      return <article key={provider} className="rounded-xl border border-border bg-card p-4 text-xs">
+        <h2 className="text-sm font-semibold">{provider === "trackon" ? "Trackon" : "Rivigo"} · {state ? state.status : "Status unavailable"}</h2>
+        <p className="mt-2">{accounts.length ? accounts.map(row => row.title).join(", ") : "No account in loaded records"}</p>
+        <p className="mt-1">{operations.length ? "Provider operations: " + operations.join(", ").replaceAll("_", " ") : "No provider operations confirmed"}</p>
+        {!enabled && <p className="mt-2 text-muted-foreground">{provider === "trackon"
+          ? "Confirm the HTTPS tracking endpoint, account credentials, scan time zone and a test AWB before enabling sync."
+          : "Verify the sandbox app, IP allowlisting and carrier approval before enabling serviceability."}</p>}
+        {blockers.length > 0 && <details className="mt-2"><summary className="cursor-pointer">Activation checks</summary><ul className="list-disc space-y-1 pl-5">{blockers.map((blocker:string) => <li key={blocker}>{blocker.replaceAll("_"," ")}</li>)}</ul></details>}
+      </article>;
+    })}
+  </section>;
+}
+
 function CourierAccessTable({ rows, loading, error, actionInFlight, onToggle, onRetry }: { rows: CourierAccessRow[]; loading: boolean; error: string | null; actionInFlight: boolean; onToggle(row: CourierAccessRow): void; onRetry(): void }) {
   return <section className="overflow-hidden rounded-xl border border-border bg-card shadow-xs">
-    <div className="border-b border-border/70 p-4"><h2 className="text-sm font-semibold">Client courier access</h2><p className="mt-1 text-xs text-muted-foreground">Each row is one client and one courier account. The same courier can appear for several accounts or clients.</p></div>
-    {loading ? <div className="p-6 text-xs text-muted-foreground">Loading provider-account assignments and readiness…</div> : error ? <div className="m-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-4"><p className="text-xs font-semibold text-amber-900 dark:text-amber-200">Courier access could not be loaded.</p><p className="mt-1 text-xs text-amber-800 dark:text-amber-200">{error}</p><button type="button" onClick={onRetry} className="mt-3 rounded-md border border-amber-500/40 px-2 py-1 text-xs font-semibold text-amber-900 dark:text-amber-100">Retry</button></div> : rows.length === 0 ? <div className="p-6 text-xs text-muted-foreground">No provider-account assignments are available for the current clients.</div> : <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-xs"><thead className="border-b border-border/70 bg-muted/30 text-xs font-bold uppercase tracking-wider text-muted-foreground"><tr><th className="px-4 py-3">Client name</th><th className="px-4 py-3">Courier account</th><th className="px-4 py-3">Policy</th><th className="px-4 py-3">Booking readiness</th><th className="px-4 py-3 text-right">Action</th></tr></thead><tbody className="divide-y divide-border/70">{rows.map((row) => <tr key={`${row.clientId}-${row.id}`} className="hover:bg-muted/20"><td className="px-4 py-3 font-semibold">{row.clientName}<p className="mt-1 text-xs font-normal text-muted-foreground" title={row.clientId}>Client ref: {row.clientId.slice(-8)}</p></td><td className="px-4 py-3"><p className="font-semibold">{row.provider[0]?.toUpperCase() + row.provider.slice(1)}</p><p className="mt-1 text-xs text-muted-foreground">{row.account_name}</p><p className="mt-1 text-xs text-muted-foreground" title={row.id}>Account ref: {row.id.slice(-8)}</p></td><td className="px-4 py-3"><StatusBadge tone={row.enabled ? "positive" : "critical"}>{row.enabled ? "ON" : "OFF"}</StatusBadge><p className="mt-1 text-xs text-muted-foreground">{row.policy_exists ? "Explicit assignment" : "Not assigned"}</p></td><td className="px-4 py-3"><StatusBadge tone={row.eligible_for_booking ? "positive" : "warning"}>{row.eligible_for_booking ? "Ready" : "Blocked"}</StatusBadge>{!row.eligible_for_booking && row.blockers?.length ? <p className="mt-1 max-w-56 text-xs text-muted-foreground">{row.blockers.join(" · ")}</p> : null}</td><td className="px-4 py-3 text-right"><button type="button" disabled={actionInFlight} onClick={() => onToggle(row)} className={cn("inline-flex h-8 min-w-20 items-center justify-center rounded-lg border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50", row.enabled ? "border-destructive/30 text-destructive hover:bg-destructive/10" : "border-emerald-500/30 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300")}>{row.enabled ? "Turn off" : "Turn on"}</button></td></tr>)}</tbody></table></div>}
+    <div className="border-b border-border/70 p-4"><h2 className="text-sm font-semibold">Client courier access</h2><p className="mt-1 text-xs text-muted-foreground">An ON policy assigns the account. It does not enable live carrier services. Check each operation separately.</p></div>
+    {loading ? <div className="p-6 text-xs text-muted-foreground">Loading provider-account assignments and readiness…</div> : error ? <div className="m-4 rounded-lg border border-amber-500/30 bg-amber-500/10 p-4"><p className="text-xs font-semibold text-amber-900 dark:text-amber-200">Courier access could not be loaded.</p><p className="mt-1 text-xs text-amber-800 dark:text-amber-200">{error}</p><button type="button" onClick={onRetry} className="mt-3 rounded-md border border-amber-500/40 px-2 py-1 text-xs font-semibold text-amber-900 dark:text-amber-100">Retry</button></div> : rows.length === 0 ? <div className="p-6 text-xs text-muted-foreground">No matching courier assignments. Check the search or the linked accounts.</div> : <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-xs"><thead className="border-b border-border/70 bg-muted/30 text-xs font-bold uppercase tracking-wider text-muted-foreground"><tr><th className="px-4 py-3">Client name</th><th className="px-4 py-3">Courier account</th><th className="px-4 py-3">Policy</th><th className="px-4 py-3">Service readiness</th><th className="px-4 py-3 text-right">Action</th></tr></thead><tbody className="divide-y divide-border/70">{rows.map((row) => <tr key={`${row.clientId}-${row.id}`} className="hover:bg-muted/20"><td className="px-4 py-3 font-semibold">{row.clientName}<p className="mt-1 text-xs font-normal text-muted-foreground" title={row.clientId}>Client ref: {row.clientId.slice(-8)}</p></td><td className="px-4 py-3"><p className="font-semibold">{row.provider[0]?.toUpperCase() + row.provider.slice(1)}</p><p className="mt-1 text-xs text-muted-foreground">{row.account_name}</p><p className="mt-1 text-xs text-muted-foreground" title={row.id}>Account ref: {row.id.slice(-8)}</p></td><td className="px-4 py-3"><StatusBadge tone={row.enabled ? "positive" : "critical"}>{row.enabled ? "ON" : "OFF"}</StatusBadge><p className="mt-1 text-xs text-muted-foreground">{row.policy_exists ? "Explicit assignment" : "Not assigned"}</p></td><td className="px-4 py-3"><StatusBadge tone={row.eligible_for_booking ? "positive" : "warning"}>{row.eligible_for_booking === true ? "Booking ready" : "Booking blocked"}</StatusBadge>
+        <p className="mt-1">Tracking: {row.eligible_for_tracking === true ? "Available" : "Unavailable"}</p>
+        <p>Quotes: {row.eligible_for_quotes === true ? "Available" : "Unavailable"}</p>
+        {row.blockers?.length ? <p className="mt-1 max-w-56 text-xs text-muted-foreground">{row.blockers.map(reason => reason.replaceAll("_", " ")).join(" · ")}</p> : null}</td><td className="px-4 py-3 text-right"><button type="button" disabled={actionInFlight} onClick={() => onToggle(row)} className={cn("inline-flex h-8 min-w-20 items-center justify-center rounded-lg border px-3 text-xs font-semibold transition disabled:cursor-not-allowed disabled:opacity-50", row.enabled ? "border-destructive/30 text-destructive hover:bg-destructive/10" : "border-emerald-500/30 text-emerald-700 hover:bg-emerald-500/10 dark:text-emerald-300")}>{row.enabled ? "Turn off" : "Turn on"}</button></td></tr>)}</tbody></table></div>}
   </section>;
 }
 
@@ -883,7 +932,7 @@ function ActionModal({ module, open, action, form, setValue, onClose, onSubmit, 
       { key: "provider", label: "Provider", options: ["delhivery", "ekart", "trackon", "xpressbees", "rivigo"] },
       { key: "accountName", label: "Account name" },
       { key: "accountType", label: "Account type", options: ["production", "staging"] },
-      { key: "secretName", label: "Cloudflare secret name" },
+      { key: "secretName", label: "Worker binding name only (never enter a key or password)" },
       { key: "client", label: "Client binding (optional)", options: clients.map((item) => item.id) },
       { key: "capabilities", label: "Capabilities" },
     ];

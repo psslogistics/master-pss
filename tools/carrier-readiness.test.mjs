@@ -69,3 +69,11 @@ test("connection button uses only an empty POST, checks account binding, never e
    assert.deepEqual(states,["waiting",expected]);
  }
 });
+
+test("all five PSS couriers distinguish configuration from live acceptance",()=>{
+ const rows=["delhivery","ekart","trackon","xpressbees","rivigo"].map(id=>({id,status:"Enabled",raw:{enabled:id==="xpressbees",operations:["tracking"]}}));
+ const out=render(CarrierReadiness,{rows});
+ for(const name of ["Delhivery","Ekart","Rivigo","Trackon"])assert.match(out,new RegExp(name+" · Disabled"));
+ assert.match(out,/XpressBees · Configured/);assert.equal(out.split("Provider operations: tracking").length,2);
+ assert.match(out,/not carrier test results/);assert.doesNotMatch(out,/Test tracking connection/);
+});

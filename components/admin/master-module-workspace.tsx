@@ -889,20 +889,27 @@ function TrackonConnectionTest({account}:{account:string}) {
 function CarrierReadiness({rows, loading, error, onRetry}: {rows: Row[]; loading: boolean; error: string | null; onRetry(): void}) {
   if (loading) return <p role="status">Checking carrier connections…</p>;
   if (error) return <div role="alert">Could not verify carrier connections. <button type="button" className="underline" onClick={onRetry}>Retry</button></div>;
+  const carriers = [
+    ["trackon","Trackon","Confirm the approved waybill and scan time zone before enabling tracking."],
+    ["rivigo","Rivigo","Verify the sandbox app, IP allowlisting and carrier approval before enabling serviceability."],
+    ["xpressbees","XpressBees","Check the franchise account and assigned waybill. B2C rates do not apply to B2B."],
+    ["ekart","Ekart","Check the PSS merchant account and staging access before testing forward shipments."],
+    ["delhivery","Delhivery","Check individual account and client permissions below."]
+  ] as const;
   return <section aria-label="Carrier connections" className="grid gap-3 sm:grid-cols-2">
-    {["trackon", "rivigo"].map(provider => {
+    <p className="sm:col-span-2 text-xs text-muted-foreground">Connections show configuration, not carrier test results. Check each client’s permissions below before booking.</p>
+    {carriers.map(([provider,label,hint]) => {
       const state = rows.find(row => row.id === provider);
       const accounts = rows.filter(row => row.id.startsWith("account-") && row.raw?.provider === provider);
       const enabled = state?.raw?.enabled === true;
       const blockers = Array.isArray(state?.raw?.blockers) ? state.raw.blockers : [];
       const operations = enabled && Array.isArray(state?.raw?.operations) ? state.raw.operations : [];
-      return <article key={provider} className="rounded-xl border border-border bg-card p-4 text-xs">
-        <h2 className="text-sm font-semibold">{provider === "trackon" ? "Trackon" : "Rivigo"} · {state ? state.status : "Status unavailable"}</h2>
-        <p className="mt-2">{accounts.length ? accounts.map(row => row.title).join(", ") : "No account in loaded records"}</p>
+      const title = !state ? "Status unavailable" : !enabled ? "Disabled" : state.status==="Enabled" ? "Configured" : state.status;
+      return <article key={provider} className="min-w-0 rounded-xl border border-border bg-card p-4 text-xs">
+        <h2 className="text-sm font-semibold">{label} · {title}</h2>
+        <p className="mt-2 [overflow-wrap:anywhere]">{accounts.length ? accounts.map(row => row.title).join(", ") : "No account in loaded records"}</p>
         <p className="mt-1">{operations.length ? "Provider operations: " + operations.join(", ").replaceAll("_", " ") : "No provider operations confirmed"}</p>
-        {!enabled && <p className="mt-2 text-muted-foreground">{provider === "trackon"
-          ? "Tracking sync is off. Verify an approved waybill and the scan time zone first. Booking, labels and pickup remain separate."
-          : "Verify the sandbox app, IP allowlisting and carrier approval before enabling serviceability."}</p>}
+        {!enabled && state && <p className="mt-2 text-muted-foreground">{hint}</p>}
         {provider==="trackon" && state?.raw?.testReady===true && typeof state.raw.testAccount==="string" && state.raw.testAccount && <TrackonConnectionTest key={state.raw.testAccount} account={state.raw.testAccount}/>}
         {blockers.length > 0 && <details className="mt-2"><summary className="cursor-pointer">Activation checks</summary><ul className="list-disc space-y-1 pl-5">{blockers.map((blocker:string) => <li key={blocker}>{blocker.replaceAll("_"," ")}</li>)}</ul></details>}
       </article>;

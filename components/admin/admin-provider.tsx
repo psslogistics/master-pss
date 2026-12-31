@@ -5,7 +5,7 @@ import { createClient } from "@/lib/supabase/client";
 import { readAllPages } from "@/lib/read-all-pages";
 import type { AdminState, AuditEvent, EmployeeDraft, Permission, PermissionKey } from "@/lib/admin-domain";
 import type { CrmContact, CrmFollowUp, CrmInteraction, CrmNote, CrmProspect, CrmProspectStage, CrmRelationshipHealth, MasterWorkspaceState } from "@/lib/master-domain";
-import { createEmptyAdminState } from "@/lib/admin-domain";
+import { canReceiveClient, createEmptyAdminState, ownershipMatches } from "@/lib/admin-domain";
 import { pssApi } from "@/lib/pss-api";
 import { confirmAdminAction, readAdminAction } from "@/lib/admin-action-ack";
 
@@ -53,7 +53,7 @@ interface AdminContextValue extends AdminState {
   updateCrmFollowUpStatus(id: string, status: CrmFollowUp["status"]): Promise<boolean>;
   snoozeCrmFollowUp(id: string, dueDate: string): Promise<boolean>;
   updateClientRelationshipHealth(clientId: string, health: CrmRelationshipHealth): Promise<boolean>;
-  refreshEmployees(): Promise<boolean>;
+  refreshEmployees(expected?: {clientId:string; employeeId:string}): Promise<boolean>;
   employeeLoadError: string;
   workspaceLoadError: string;
 }
@@ -177,7 +177,7 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  const refreshEmployees = useCallback(async () => {
+  const refreshEmployees = useCallback(async (expected?: {clientId:string; employeeId:string}) => {
     setEmployeesLoading(true);
     setEmployeeLoadError("");
     try {
@@ -213,6 +213,11 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
       const employees = result.employees.map((item) => { const assignment = Array.isArray(item.assignment) ? item.assignment[0] : item.assignment; const roleCode = assignment?.role?.role_code ?? "operations_executive"; return { id: item.user_id, employeeCode: item.employee_code, name: item.profile?.display_name ?? item.profile?.email ?? "Employee", email: item.profile?.email ?? "", phone: item.profile?.phone ?? "", department: item.department ?? "Operations", roleId: assignment?.role?.id ?? "", workspaceSlug: item.workspace_slug ?? "", status: item.employment_status === "disabled" ? "Disabled" as const : item.employment_status === "invited" ? "Invited" as const : "Active" as const, lastActive: item.last_active_at ? new Date(item.last_active_at).toLocaleString() : "Unavailable", joinedAt: item.joined_at ?? "", permissionOverrides: (overrideRows ?? []).filter((override) => override.employee_user_id === item.user_id).map((override) => ({ permissionKey: override.permission_key as PermissionKey, mode: override.mode as "grant" | "revoke" })), isSuperAdmin: roleCode === "super_admin", accessBlockReason: !item.profile || item.profile.status!=="active"?"Sign-in profile not active":item.profile.must_change_password===true?"Password change required":!assignment?.role?.id?"No active role assignment":undefined, identityEnvironment: item.identity_environment ?? "unclassified" as const }; });
       const clients = (clientRows ?? []).map((client) => ({ id: client.id, code: client.client_code ?? "", name: client.legal_name, city: "", status: client.status === "active" ? "Active" as const : "On hold" as const, onboardedByEmployeeId: "", assignedToEmployeeId: assigneeByClient.get(client.id) ?? "", shipmentVolume: null, openTickets: null, lastActivity: "Unavailable" }));
       setState((current) => ({ ...current, employees, clients }));
+      if (expected) {
+        return clients.some(client => client.id === expected.clientId)
+          && employees.some(employee => employee.id === expected.employeeId && canReceiveClient(employee))
+          && ownershipMatches(clientAssignments ?? [], expected);
+      }
       return true;
     } catch {
       setEmployeeLoadError("Client and employee ownership could not be loaded. Retry the request.");
@@ -454,23 +459,28 @@ export function AdminProvider({ children }: { children: React.ReactNode }) {
     void performAccessWrite(()=>fetch("/api/admin/roles",{method:"PATCH",redirect:"manual",headers:{"content-type":"application/json"},body:JSON.stringify({roleId,permissionKey:key,enabled})}),{roleId,permissionKey:key,enabled},refreshRoles,setRolesLoadError,`Role permission ${key} was saved.`,enabled?"success":"warning");
   },[state.roles,rolesLoading,rolesLoadError,performAccessWrite,refreshRoles]);
 
+  const transferLock = useRef(false);
   const assignClient = useCallback(async (clientId: string, employeeId: string): Promise<{ ok: boolean; error?: string; warning?: string }> => {
     const client = state.clients.find((item) => item.id === clientId);
     const employee = state.employees.find((item) => item.id === employeeId);
-    if (!client || !employee) return { ok: false, error: "Choose a valid client and active employee." };
+    if (transferLock.current || employeesLoading || employeeLoadError) return { ok: false, error: "Refresh the employee directory and wait for any transfer to finish." };
+    if (!client || client.status !== "Active" || !employee || !canReceiveClient(employee) || client.assignedToEmployeeId === employeeId) return { ok: false, error: "Choose an active client and a different eligible employee." };
+    transferLock.current = true;
     try {
       const response = await fetch("/api/admin/employee-client-assignment", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientId, employeeId }) });
       const result = await response.json() as { error?: string };
       if (!response.ok) return { ok: false, error: result.error ?? "Unable to transfer this client." };
-      const refreshed = await refreshEmployees();
+      const refreshed = await refreshEmployees({clientId,employeeId});
       if (!refreshed) {
-        emitAdminToast("Transfer was saved, but the authoritative ownership list could not be refreshed. Retry the directory before treating it as verified.", "warning");
-        return { ok: true, warning: "The transfer was saved, but the authoritative ownership list did not refresh. Retry the client directory to verify the new owner." };
+        emitAdminToast("Transfer submitted. The directory did not confirm the requested owner.", "warning");
+        return { ok: true, warning: "Ownership is not confirmed. Refresh and check the assigned employee before repeating the transfer." };
       }
       emitAdminToast(`${client.name} was assigned to ${employee.name}.`, "success");
       return { ok: true };
-    } catch { return { ok: false, error: "Unable to reach the assignment service." }; }
-  }, [refreshEmployees, state.clients, state.employees]);
+    } catch {
+      return { ok: true, warning: "No confirmation received. Refresh ownership before submitting again." };
+    } finally { transferLock.current = false; }
+  }, [refreshEmployees, state.clients, state.employees, employeesLoading, employeeLoadError]);
 
   const mutateWorkspace = useCallback<AdminContextValue["mutateWorkspace"]>((label, updater, _audit) => {
     commit((current) => {

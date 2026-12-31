@@ -114,6 +114,19 @@ export function isExplicitTestEmployee(employee: Pick<Employee, "identityEnviron
   return explicitTestMarker.test(employee.employeeCode) || explicitTestMarker.test(employee.department);
 }
 
+export function canReceiveClient(employee: Employee): boolean {
+  return employee.status === "Active" && !employee.isSuperAdmin && Boolean(employee.roleId)
+    && !employee.accessBlockReason && !isExplicitTestEmployee(employee);
+}
+
+export function ownershipMatches(
+  rows: ReadonlyArray<{client_id:string; employee_user_id:string; is_active:boolean}>,
+  expected: {clientId:string; employeeId:string},
+): boolean {
+  const active = rows.filter(row => row.client_id === expected.clientId && row.is_active === true);
+  return active.length === 1 && active[0].employee_user_id === expected.employeeId;
+}
+
 export interface Client {
   id: string;
   name: string;

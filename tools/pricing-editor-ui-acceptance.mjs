@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import { createRequire } from "node:module";
 import ts from "typescript";
 import * as pricing from "../lib/pricing-editor.ts";
+import * as operations from "../lib/master-operations.ts";
 import * as identity from "../lib/client-identity.ts";
 const require = createRequire(import.meta.url);
 const React = require("react");
@@ -24,8 +25,11 @@ const version=(client_id)=>({id:client_id+"-version",client_id,provider:"delhive
 const rules=(n)=>[{code:"fuel",label:"Fuel",calculation_type:"percent",basis:"freight_plus_docket",value:n,enabled:1,display_order:22},{code:"fm",label:"FM disabled",calculation_type:"per_kg",basis:"chargeable_weight",value:1,enabled:0,display_order:33}];
 function deferred(){let resolve,reject; const promise=new Promise((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject};}
 const aRead=deferred();
+const quoteCalls=[];
 let cFail=true, bVersion=version("b"), postCalls=[], previewWait=null;
 async function pssApi(url,init={}) {
+ if(url.includes("/v1/provider-account-policies?"))return {data:[{id:"account",account_name:"04",provider:"delhivery",eligible_for_booking:true}]};
+ if(url.includes("/v1/warehouses?"))return {data:["a","b"].map(client_id=>({id:"warehouse-"+client_id,client_id,provider:"delhivery",provider_account_id:"account",provider_status:"active",provider_reference:"verified",name:"Warehouse "+client_id,address:"Test street",city:"Delhi",state:"Delhi",pincode:"110001",contact:"9999999999"}))};
  if(url.includes("/internal/margins?"))return {data:[]};
  if(url.includes("versions?client_id=")){
    const client=url.split("=").at(-1);
@@ -36,7 +40,7 @@ async function pssApi(url,init={}) {
  if(url.endsWith("/a-version"))return {data:{version:version("a"),rate_matrices:{other:matrix(9)},charge_rules:rules(3),oda_minimum_override:null}};
  if(url.endsWith("/b-version"))return {data:{version:bVersion,rate_matrices:{other:matrix(12),EXACT_COURIER:matrix(9)},charge_rules:rules(15),oda_minimum_override:null}};
  if(url.endsWith("/pricing/versions")&&init.method==="POST"){const payload=JSON.parse(init.body);postCalls.push(payload);return {ok:true,data:{id:"draft",client_id:payload.client_id,status:payload.status}};}
- if(url.endsWith("/pricing/quotes")){const payload=JSON.parse(init.body);if(previewWait)return previewWait.promise;return {data:{client_id:payload.client_id,quote_id:null,total:456,lane:"N1→N2",chargeableWeightKg:31}};}
+ if(url.endsWith("/pricing/quotes")){const payload=JSON.parse(init.body);quoteCalls.push(payload);if(previewWait)return previewWait.promise;return {data:{client_id:payload.client_id,quote_id:null,total:456,lane:"N1→N2",chargeableWeightKg:31}};}
  throw Error("Unexpected isolated request: "+url);
 }
 globalThis.fetch=async(url,init)=>{
@@ -45,6 +49,7 @@ globalThis.fetch=async(url,init)=>{
  throw Error("Unexpected isolated fetch: "+url);
 };
 const mockRequire=(specifier)=>{
+ if(specifier==="@/lib/master-operations")return operations;
  if(specifier==="@/lib/client-identity")return identity;
  if(specifier==="@/lib/pricing-editor")return pricing;
  if(specifier==="@/lib/pss-api")return {pssApi};
@@ -78,6 +83,20 @@ await action(()=>aRead.resolve({data:[version("a")]}));
 assert.equal(field("Fuel %").value,"15");assert.equal(field("Volumetric divisor").value,"2832","late client A response must not populate B");
 await action(()=>button("Preview PSS charge").click());
 assert.match(text(),/456\.00/);
+const pick=()=>document.querySelector('select[aria-label="Saved pickup warehouse"]');
+const typePin=pin=>{const input=field("Origin pincode");Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype,"value").set.call(input,pin);input.dispatchEvent(new Event("input",{bubbles:true}));};
+assert.equal(quoteCalls.at(-1).warehouse_id,undefined);
+await action(()=>typePin("110001"));
+assert.deepEqual([...pick().options].map(x=>x.value),["","warehouse-b"]);
+await action(()=>choose(pick(),"warehouse-b"));
+await action(()=>button("Preview PSS charge").click());
+assert.equal(quoteCalls.at(-1).warehouse_id,"warehouse-b");
+assert.equal(quoteCalls.at(-1).provider_account_id,"account");
+await action(()=>typePin("110002"));
+assert.equal(pick().value,"");
+await action(()=>button("Preview PSS charge").click());
+assert.equal(quoteCalls.at(-1).warehouse_id,undefined);
+console.log("Warehouse scope, matching PIN, optional FM context passed");
 await action(()=>choose(client(),"c"));
 assert.match(text(),/Synthetic history unavailable/);assert.equal(button("Save draft"),undefined);assert.doesNotMatch(text(),/456\.00/);
 cFail=false;

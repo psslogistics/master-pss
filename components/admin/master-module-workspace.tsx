@@ -2,7 +2,7 @@
 import ApiAccessReview from "@/components/admin/api-access-review";
 import { clientLabelById } from "@/lib/client-identity";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -12,13 +12,13 @@ import { EmptyState, Field, Modal, StatusBadge, inputClass } from "@/components/
 import Dropdown from "@/components/ui/dropdown";
 import type { AdminNavItem } from "@/lib/admin-navigation";
 import { isExplicitTestEmployee } from "@/lib/admin-domain";
-import { financeApprovalAllowed, financeApprovalNotice } from "@/lib/finance-approval";
+import { invoiceRow, financeRequest, financeMoney, financeApprovalAllowed, financeApprovalNotice } from "@/lib/finance-approval";
 import { cn } from "@/lib/utils";
 import { csvRows } from "@/lib/csv";
 import { getTicketSlaState, isTicketSlaAttention } from "@/lib/ticket-sla";
 import { selectedVisibleRecord, TicketReplyAttempts } from "@/lib/ticket-thread";
 import MasterTicketConversation from "@/components/admin/master-ticket-conversation";
-import { pssApi } from "@/lib/pss-api";
+import { pssApi, getPssActor } from "@/lib/pss-api";
 import type { MasterShipmentRow } from "@/components/admin/master-shipment-workspace-client-v2";
 
 function WorkspaceChunkLoading() { return <div role="status" aria-label="Loading selected workspace" className="min-h-48 animate-pulse rounded-xl border border-border bg-muted/40 p-4 text-sm text-muted-foreground">Loading selected workspace…</div>; }
@@ -78,8 +78,9 @@ const routeMeta: Record<string, { eyebrow: string; primary: string; description?
   "/support/tickets": { eyebrow: "Support inbox", primary: "New ticket" },
   "/support/sla-escalations": { eyebrow: "SLA monitor", primary: "Escalate selected" },
   "/finance/wallets": { eyebrow: "Wallet control", primary: "Record adjustment" },
-  "/finance/billing-invoices": { eyebrow: "Invoice desk", primary: "Create adjustment" },
+  "/finance/billing-invoices": { eyebrow: "Invoice desk", primary: "Create manual invoice" },
   "/finance/transactions": { eyebrow: "Transaction ledger", primary: "Export ledger" },
+  "/finance/weight-reconciliation": { eyebrow: "Weight disputes · read only", primary: "Refresh weights" },
   "/finance/margins": { eyebrow: "Profitability desk", primary: "Refresh margins" },
   "/insights/analytics": { eyebrow: "Analytics studio", primary: "Refresh analysis" },
   "/insights/reports": { eyebrow: "Report catalogue", primary: "Generate report" },
@@ -138,6 +139,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
   const [filter, setFilter] = useState("All");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [replyAttempts] = useState(() => new TicketReplyAttempts(() => crypto.randomUUID()));
+  const pendingFinance = useRef(new Map<string, string>());
   const [modal, setModal] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [credentialSecret, setCredentialSecret] = useState<{ id: string; secret: string } | null>(null);
@@ -272,6 +274,32 @@ export default function MasterModuleWorkspace({ module }: Props) {
         .catch((error) => { if (active) { setLiveRows([]); setLiveRowsLoading(false); setLiveRowsError(error instanceof Error ? error.message : "Activity records could not be loaded."); } });
       return () => { active = false; };
     }
+    if (module.href === "/finance/weight-reconciliation") {
+      void pssApi<{data: Array<Record<string,unknown>>}>("/v1/weight-reconciliation", { cache: "no-store" })
+        .then(({data}) => {
+          if (!active) return;
+          if (!Array.isArray(data)) throw Error("Weight records unavailable.");
+          setLiveRows(data.map(item => {
+            if (!item?.id || !item.client_id) throw Error("Missing weight record or client identifier.");
+            const refs = [...new Set([item.lr_number,item.master_awb,item.tracking_number,item.shipment_pss_reference].filter(Boolean))];
+            return {
+              id: String(item.id),
+              title: [clientName(String(item.client_id), clients), ...refs, !refs.length && item.shipment_id].filter(Boolean).join(" · "),
+              detail: [item.status, item.ticket_id, item.ticket_reason, item.shipment_id, item.id].filter(Boolean).join(" · "),
+              status: String(item.ticket_status || (item.ticket_id ? "Unknown ticket status" : "No ticket")),
+              meta: kg(item.initial_billable_weight_kg) + " → " + kg(item.billable_weight_kg),
+              raw: item,
+            };
+          }));
+          setLiveRowsLoading(false);
+        })
+        .catch(error => {
+          if (!active) return;
+          setLiveRows([]); setLiveRowsLoading(false);
+          setLiveRowsError(error instanceof Error ? error.message : "Unable to load weight records.");
+        });
+      return () => { active = false; };
+    }
     const financeRoute = ["/finance/wallets", "/finance/billing-invoices", "/finance/transactions"].includes(module.href);
     if (financeRoute) {
       const walletRequest = module.href !== "/finance/billing-invoices"
@@ -288,7 +316,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
         const walletItems = walletResult?.data ?? [];
         const billingItems = billingResult?.data ?? [];
         const walletRowsLoaded = walletRows(walletItems);
-        const billingRowsLoaded = recordRows(billingItems);
+        const billingRowsLoaded = billingItems.map(item => invoiceRow(item, clientName(String(item.client_id), clients)));
         const nextRows = module.href === "/finance/wallets"
           ? walletRowsLoaded
           : module.href === "/finance/billing-invoices"
@@ -385,7 +413,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
         const result = await pssApi<FinancePageResponse>(`${endpoint}?limit=100&offset=${page.offset}`);
         const nextRows = source === "wallet"
           ? result.data.map((item) => ({ id: String(item.id), title: `${String(item.type ?? "adjustment")} · ₹${Number(item.amount ?? 0).toLocaleString("en-IN")}`, detail: `${String(item.client_id ?? "Client")} · ${String(item.reference ?? "No reference")}`, status: String(item.status ?? "pending"), meta: `Balance after: ₹${Number(item.balance_after ?? 0).toLocaleString("en-IN")} · ${String(item.created_at ?? "")}`, raw: item }))
-          : result.data.map((item) => { const row = recordRowsForList([item])[0]; return module.href === "/finance/transactions" ? { ...row, title: `Billing · ${row.title}` } : row; });
+          : result.data.map((item) => { const row = invoiceRow(item, clientName(String(item.client_id), clients)); return module.href === "/finance/transactions" ? { ...row, title: `Billing · ${row.title}` } : row; });
         if (source === "wallet" && module.href === "/finance/transactions") for (const row of nextRows) row.title = `Wallet · ${row.title}`;
         setLiveRows((current) => {
           const combined = [...current, ...nextRows.filter((row) => !current.some((existing) => existing.id === row.id))];
@@ -509,12 +537,13 @@ export default function MasterModuleWorkspace({ module }: Props) {
 
   function primaryAction() {
     if (/export/i.test(meta.primary)) { downloadCsv(module.label, rows); const completeness = module.href === "/employee-activity" || module.href === "/clients/activity" ? `Showing ${rows.length} of ${activityTotal ?? "an unknown total"} events; scroll to load older events before exporting more.` : financeRoute ? `Showing ${rows.length} of ${financeTotal ?? "an unknown total"} financial records; scroll to load more before exporting the rest.` : `${rows.length} currently loaded records.`; setNotice(`${module.label} export downloaded locally. ${completeness}`); return; }
+    if (module.href === "/finance/weight-reconciliation") { setRefreshKey(value => value + 1); return; }
     if (/refresh|check/i.test(meta.primary)) { setRefreshKey((value) => value + 1); setNotice(`${module.label} refreshed from production.`); return; }
     if (/mark all read/i.test(meta.primary)) { void Promise.all(liveRows.filter((item) => item.status !== "Read").map((item) => pssApi(`/v1/notifications/${item.id}`, { method: "PATCH", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify({ is_read: true }) }))).then(() => { setNotice("All notifications were marked as read in production."); setRefreshKey((value) => value + 1); }).catch((error) => setNotice(error instanceof Error ? error.message : "Unable to update notifications.")); return; }
     if (/run selected|revoke selected|acknowledge selected|escalate selected/i.test(meta.primary)) { if (!selected) { setNotice("Select a production record before taking this action."); return; } void performAction(meta.primary, selected.id); return; }
     if (integrationWorkspace && credentialSecret) { setNotice("Copy the one-time credential secret before creating another."); return; }
       if (!hasSupportedWorkspaceWrite(module.href)) { setNotice(`${module.label} is currently read-only. No production write is enabled for this module.`); return; }
-    setForm({}); setModal(meta.primary);
+    setNotice(null); setForm({}); setModal(meta.primary);
   }
 
   async function toggleCourierAccess(row: CourierAccessRow) {
@@ -654,18 +683,25 @@ export default function MasterModuleWorkspace({ module }: Props) {
       setRefreshKey((value) => value + 1);
     } else if (href === "/finance/wallets" || href === "/finance/billing-invoices") {
       try {
-        const amount = Number(form.amount);
-        if (!form.client) { setNotice("Choose the client before saving a finance record."); return; }
-        if (!Number.isFinite(amount) || amount <= 0) { setNotice("Enter a positive finance amount."); return; }
-        if (href === "/finance/wallets" && (form.reason ?? "").trim().length < 3) { setNotice("Add a clear adjustment reason before changing a wallet."); return; }
+        const payload = financeRequest(href, form);
+        if (!clients.some(client => client.id === payload.client_id)) throw Error("Choose a current client.");
         const endpoint = href === "/finance/wallets" ? "/v1/wallet" : "/v1/billing";
-        const body = href === "/finance/wallets"
-          ? { client_id: form.client, type: form.direction === "Credit" ? "credit" : "debit", amount, reference: form.reason.trim() }
-          : { client_id: form.client, amount, invoice_number: (form.invoiceNumber ?? "").trim() || undefined, due_date: form.dueDate || undefined };
-        const result = await pssApi<{ data: { id: string; status: string } }>(endpoint, { method: "POST", headers: { "Idempotency-Key": crypto.randomUUID() }, body: JSON.stringify(body) });
-        setNotice(`${href === "/finance/wallets" ? "Wallet transaction" : "Billing record"} ${result.data.id} persisted in production with status ${result.data.status}.`);
+        const expectedActor = await getPssActor();
+        const body = JSON.stringify(payload);
+        const signature = JSON.stringify([expectedActor, endpoint, body]);
+        const key = pendingFinance.current.get(signature) ?? crypto.randomUUID();
+        pendingFinance.current.set(signature, key);
+        const result = await pssApi<{ data: { id: string; client_id: string; amount: number; status: string } }>(endpoint, {
+          method: "POST", expectedActor, headers: { "Idempotency-Key": key }, body
+        });
+        const saved = result.data;
+        if (!saved?.id || saved.client_id !== payload.client_id || saved.amount !== payload.amount || saved.status !== "pending")
+          throw Error("The API did not confirm this finance record. Check the register before retrying.");
+        pendingFinance.current.delete(signature);
+        setQuery(""); setFilter("All"); setSelectedId(saved.id);
+        setNotice(`${href === "/finance/wallets" ? "Wallet adjustment" : "Manual invoice"} ${saved.id} is pending approval. No payment has been recorded.`);
         setRefreshKey((value) => value + 1);
-      } catch (error) { setNotice(error instanceof Error ? error.message : "Unable to persist the finance record."); }
+      } catch (error) { setNotice(error instanceof Error ? error.message : "Unable to persist the finance record."); return; }
     } else if (href === "/operations/returns") {
       if (!form.client || !clients.some((client) => client.id === form.client)) { setNotice("Select a valid client before requesting a return."); return; }
       if (!form.shipment?.trim()) { setNotice("Choose the shipment that needs to be returned."); return; }
@@ -729,7 +765,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
         <input type="search" value={courierSearch} onChange={(event) => setCourierSearch(event.target.value)} placeholder="e.g. Trackon, D22808 or Rivigo" className={inputClass} />
       </label>
       <CourierAccessTable rows={filterAssignments(courierAccessRows, courierSearch)} loading={courierAccessLoading} error={courierAccessError} actionInFlight={actionInFlight} onToggle={(row) => void toggleCourierAccess(row)} onRetry={() => setRefreshKey((value) => value + 1)} />
-      <ActionModal module={module} open={Boolean(modal)} action={modal} form={form} setValue={setValue} onClose={() => setModal(null)} onSubmit={submit} clients={clients} employees={employees} courierOptions={courierOptions.map((provider) => provider[0].toUpperCase() + provider.slice(1))} />
+      <ActionModal saving={actionInFlight} notice={financeRoute ? notice : null} module={module} open={Boolean(modal)} action={modal} form={form} setValue={setValue} onClose={() => setModal(null)} onSubmit={submit} clients={clients} employees={employees} courierOptions={courierOptions.map((provider) => provider[0].toUpperCase() + provider.slice(1))} />
     </div>;
   }
   if (module.status !== "live") {
@@ -745,7 +781,8 @@ export default function MasterModuleWorkspace({ module }: Props) {
     {credentialSecret && <section className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-sm"><p className="font-semibold text-amber-900 dark:text-amber-200">One-time API secret · {credentialSecret.id}</p><code className="mt-2 block break-all rounded-lg border border-amber-500/20 bg-background/70 p-3 font-mono text-xs">{credentialSecret.secret}</code><p className="mt-2 text-xs text-amber-800 dark:text-amber-200">Copy this secret now. It is held only in this page state and will not be retrieved or displayed again.</p><button type="button" onClick={() => setCredentialSecret(null)} className="mt-3 h-8 rounded-lg border border-amber-500/30 px-3 text-xs font-semibold text-amber-900 dark:text-amber-100">I copied the secret</button></section>}
     <section className="grid gap-3 sm:grid-cols-3">{metrics(module.href, clients, rows, ticketMetrics).map((item) => <Metric key={item.label} {...item} />)}</section>
     {(module.href === "/employee-activity" || module.href === "/clients/activity") && <p className="-mt-3 text-xs text-muted-foreground">Showing {rows.length.toLocaleString("en-IN")} of {activityTotal === null ? "an unknown total" : `${activityTotal.toLocaleString("en-IN")} events`}. Scroll to load older events; export includes loaded records only.</p>}
-    {financeRoute && <p className="-mt-3 text-xs text-muted-foreground">Showing {rows.length.toLocaleString("en-IN")} of {financeTotal === null ? "an unknown total" : `${financeTotal.toLocaleString("en-IN")} records`}{financeHasMore ? ". Scroll to load more; export includes loaded records only." : ". Export includes currently loaded records only."}</p>}
+    {financeRoute && financeHasMore && <button type="button" disabled={financeLoadingMore || liveRowsLoading} className="rounded-lg border p-2 text-xs" onClick={loadMoreRecords}>Load more finance records</button>}
+    {financeRoute && <p className="-mt-3 text-xs text-muted-foreground">Showing {rows.length.toLocaleString("en-IN")} of {financeTotal === null ? "an unknown total" : `${financeTotal.toLocaleString("en-IN")} records`}{financeHasMore ? ". Search and export include loaded records only." : ". Export includes currently loaded records only."}</p>}
     {integrationWorkspace && <ApiAccessReview clients={clients} />}
     <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-border bg-card shadow-xs">{integrationWorkspace ? <div className="shrink-0 space-y-3 border-b border-border/70 p-3">
       <div className="flex flex-wrap items-center gap-2">
@@ -765,7 +802,7 @@ export default function MasterModuleWorkspace({ module }: Props) {
       </div>
       <p className="text-xs text-muted-foreground">Search and filters apply on the server. Up to 50 records per page; no full-history load. New activity may change when records appear; refresh from page 1 for the newest events.</p>
     </div> : <div className="flex shrink-0 flex-col gap-2 border-b border-border/70 p-3 sm:flex-row"><div className="relative min-w-0 flex-1"><Search className="absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" /><input value={query} onChange={(event) => setQuery(event.target.value)} className={cn(inputClass, "h-9 pl-9 text-xs")} placeholder={`Search ${module.label.toLowerCase()}`} /></div><Dropdown label="Filter records" value={filter === "All" ? "" : filter} onChange={(value) => setFilter(value || "All")} options={[...new Set(rows.map((row) => row.status))]} className="w-full shrink-0 sm:w-48" /></div>}<div className="grid min-h-[420px] min-w-0 flex-1 gap-0 xl:grid-cols-[minmax(0,1fr)_360px]"><div role="region" aria-label="Loaded records" tabIndex={0} className="min-h-0 min-w-0 max-h-[42vh] overflow-y-auto divide-y divide-border/70 xl:max-h-none" onScroll={(event) => { const element = event.currentTarget; if (element.scrollTop + element.clientHeight >= element.scrollHeight - 160) loadMoreRecords(); }}>{selected && <a href="#master-selected-record" className="sticky top-0 z-10 flex min-h-11 items-center justify-center gap-2 border-b border-border bg-card px-3 py-2 text-sm font-semibold text-primary xl:hidden">View selected record details <span aria-hidden="true">↓</span></a>}{filtered.map((row) => <button key={row.id} aria-pressed={selected?.id === row.id} onClick={() => setSelectedId(row.id)} className={cn("grid w-full gap-2 px-4 py-3 text-left transition hover:bg-muted/40 sm:grid-cols-[10px_minmax(0,1fr)_140px_90px] sm:items-center", selected?.id === row.id && "bg-primary/5")}><span className={cn("size-2 rounded-full", row.status && `bg-${tone(row.status) === "critical" ? "destructive" : tone(row.status) === "warning" ? "amber-500" : tone(row.status) === "positive" ? "emerald-500" : "primary"}`)} /><span className="min-w-0"><span className="block text-sm font-semibold [overflow-wrap:anywhere] xl:truncate">{row.title}</span><span className="mt-1 block text-xs text-muted-foreground [overflow-wrap:anywhere] xl:truncate">{row.detail}</span></span><span className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{row.meta}</span><StatusBadge tone={tone(row.status)}>{row.status}</StatusBadge></button>)}{(shipmentLoadingMore || ticketLoadingMore || activityLoadingMore || financeLoadingMore) && <p className="p-3 text-center text-xs text-muted-foreground">{ticketLoadingMore ? "Loading more tickets…" : activityLoadingMore ? "Loading older activity…" : financeLoadingMore ? "Loading more finance records…" : "Loading more shipments…"}</p>}{filtered.length === 0 && <div className="p-4">{liveRowsLoading ? <p className="text-xs text-muted-foreground">Loading production records…</p> : liveRowsError ? <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3"><p className="text-xs font-semibold text-amber-900 dark:text-amber-200">Production data could not be loaded.</p><p className="mt-1 text-xs text-amber-800 dark:text-amber-200">{liveRowsError}</p><button type="button" onClick={() => setRefreshKey((value) => value + 1)} className="mt-2 rounded-md border border-amber-500/40 px-2 py-1 text-xs font-semibold text-amber-900 dark:text-amber-100">Retry</button></div> : <EmptyState {...(integrationWorkspace ? { title: "No matching integration records", description: "Change the search, client or status filter, or return to the newest page." } : emptyStateCopy(module.href, query, filter))} />}</div>}</div><div id="master-selected-record" role="region" aria-label="Selected record details" tabIndex={-1} className="flex min-h-0 min-w-0 flex-col border-t border-border/70 p-4 xl:border-l xl:border-t-0">{selected && <p className="mb-3 text-sm font-medium text-muted-foreground xl:hidden">Details for the selected record</p>}<DetailPanel key={JSON.stringify([module.href, selected?.id, selected?.raw?.client_id, selected?.raw?.shipment_id])} module={module} row={selected} replyAttempts={replyAttempts} onAction={performAction} onEdit={openShipmentEditor} onRefresh={()=>setRefreshKey(v=>v+1)} /></div></div></section>
-    {module.href === "/operations/pickups" ? modal && <MasterPickupForm clients={clients} onClose={() => setModal(null)} onSaved={(message) => {setModal(null);setNotice(message);setRefreshKey(v=>v+1)}} /> : <ActionModal module={module} open={Boolean(modal)} action={modal} form={form} setValue={setValue} onClose={() => setModal(null)} onSubmit={submit} clients={clients} employees={employees} courierOptions={courierOptions.map((provider) => provider[0].toUpperCase() + provider.slice(1))} />}
+    {module.href === "/operations/pickups" ? modal && <MasterPickupForm clients={clients} onClose={() => setModal(null)} onSaved={(message) => {setModal(null);setNotice(message);setRefreshKey(v=>v+1)}} /> : <ActionModal saving={actionInFlight} notice={financeRoute ? notice : null} module={module} open={Boolean(modal)} action={modal} form={form} setValue={setValue} onClose={() => setModal(null)} onSubmit={submit} clients={clients} employees={employees} courierOptions={courierOptions.map((provider) => provider[0].toUpperCase() + provider.slice(1))} />}
     {shipmentEdit && <ShipmentEditModal values={shipmentEdit.values} open saving={actionInFlight} onChange={(values) => setShipmentEdit((current) => current ? { ...current, values } : current)} onClose={() => setShipmentEdit(null)} onSubmit={() => void saveShipmentEdit(shipmentEdit.values)} />}
   </div>;
 }
@@ -777,6 +814,16 @@ type FinancePageResponse = { data: Array<Record<string, unknown>>; pagination?: 
 type FinancePageState = Record<"wallet" | "billing", { offset: number; total: number | null; hasMore: boolean }>;
 type ShipmentEditValues = Record<string, string>;
 type Row = MasterShipmentRow;
+function kg(value: unknown) {
+  if (typeof value !== "number" && !(typeof value === "string" && value.trim())) return "Unavailable";
+  return Number.isFinite(Number(value)) && Number(value) >= 0 ? Number(value) + " kg" : "Unavailable";
+}
+function weightDeadline(value: unknown) {
+  if (typeof value !== "string") return "Not available";
+  const iso = value.trim().replace(" ", "T");
+  const instant = new Date(/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d(\.\d+)?)?$/.test(iso) ? iso + "Z" : iso);
+  return Number.isFinite(instant.getTime()) ? instant.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" }) : "Not available";
+}
 function recordRowsForList(items: Array<Record<string, unknown>>): Row[] { return items.map((item) => { const reference = item.reference ?? item.tracking_number ?? item.provider_reference ?? item.awb ?? item.id; const route = [item.origin, item.destination].filter((value) => typeof value === "string" && value.trim()).join(" → "); const provider = typeof item.provider === "string" && item.provider.trim() ? item.provider : ""; return { id: String(item.id ?? reference), title: String(item.title ?? item.name ?? reference ?? "Production record"), detail: String(item.detail ?? item.description ?? item.subject ?? [route, provider].filter(Boolean).join(" · ")), status: String(item.status ?? "pending"), meta: String(item.meta ?? item.created_at ?? item.updated_at ?? ""), raw: item }; }); }
 
 function metrics(href: string, clients: ClientSummary[], rows: Row[] = [], ticketMetrics: { total: number | null; open: number | null; attention: number | null }) {
@@ -851,6 +898,28 @@ function DetailPanel({ module, row, replyAttempts, onAction, onEdit,onRefresh }:
     {isTicket && <MasterTicketConversation ticketId={row.id} description={row.raw?.description} attempts={replyAttempts}/>}
     {pickupOpen && <label className="grid gap-1.5 text-xs font-semibold"><span>Assign to active employee</span><select value={assigneeId} onChange={(event) => setAssigneeId(event.target.value)} className={inputClass}><option value="">Choose employee</option>{employees.filter((employee) => employee.status === "Active" && !isExplicitTestEmployee(employee)).map((employee) => <option key={employee.id} value={employee.id}>{employee.name}{employee.identityEnvironment === "unclassified" ? " · Environment unclassified" : ""}</option>)}</select></label>}
     {isTicket && <label className="grid gap-1.5 text-xs font-semibold"><span>Assign ticket to employee</span><select value={selectedAssignee} onChange={(event) => setAssigneeId(event.target.value)} className={inputClass}><option value="">Unassigned</option>{assignedTo && employees.some((employee) => employee.id === assignedTo && isExplicitTestEmployee(employee)) && <option value={assignedTo} disabled>{employeeName(assignedTo, employees)} · Test identity (reassign required)</option>}{employees.filter((employee) => employee.status === "Active" && !isExplicitTestEmployee(employee)).map((employee) => <option key={employee.id} value={employee.id}>{employee.name}{employee.identityEnvironment === "unclassified" ? " · Environment unclassified" : ""}</option>)}</select>{employees.some((employee) => employee.status === "Active" && !isExplicitTestEmployee(employee) && employee.identityEnvironment !== "production") && <span className="font-normal text-amber-700">Unclassified identities are shown for continuity; classify test accounts in Employees before assigning production work.</span>}</label>}
+    {module.href === "/finance/billing-invoices" && row.raw && <div className="space-y-2 text-xs">
+      <Info label="Invoice number" value={String(row.raw.invoice_number || "Not assigned")} />
+      <Info label="Invoice total" value={financeMoney(row.raw.amount, row.raw.currency)} />
+      <Info label="Due date" value={String(row.raw.due_date || "Not set")} />
+      <Info label="Chargeable weight (kg)" value={String(row.raw.chargeable_weight_kg ?? "Not available")} />
+      {Array.isArray(row.raw.line_items) && row.raw.line_items.map((line,i) => line && typeof line === "object" && <Info key={i} label={String(line.label || line.code || "Charge")} value={financeMoney(line.amount,row.raw?.currency)} />)}
+      {Array.isArray(row.raw.amendments) && row.raw.amendments.map((am,i) => am && typeof am === "object" && <Info key={i} label={String(am.reason || am.amendment_type || "Amendment")} value={financeMoney(am.previous_amount,row.raw?.currency) + " → " + financeMoney(am.new_amount,row.raw?.currency)} />)}
+    </div>}
+    {module.href === "/finance/weight-reconciliation" && row.raw && <div className="space-y-2">
+      <Info label="Shipment" value={String(row.raw.shipment_id || "Unavailable")} />
+      <Info label="Declared actual" value={kg(row.raw.declared_weight_kg)} />
+      <Info label="Declared volumetric" value={kg(row.raw.declared_volumetric_weight_kg)} />
+      <Info label="Booked billable" value={kg(row.raw.initial_billable_weight_kg)} />
+      <Info label="Measured" value={kg(row.raw.measured_weight_kg)} />
+      <Info label="Courier billed" value={kg(row.raw.courier_billed_weight_kg)} />
+      <Info label="Current billable" value={kg(row.raw.billable_weight_kg)} />
+      <Info label="Reconciliation" value={String(row.raw.status || "Unknown")} />
+      <Info label="Dispute deadline (IST)" value={weightDeadline(row.raw.client_dispute_deadline_at ?? row.raw.ticket_deadline_at)} />
+      <Info label="Ticket" value={String(row.raw.ticket_id || "No ticket")} />
+      <Info label="Ticket status" value={row.status} />
+      <Info label="Reason" value={String(row.raw.ticket_reason || "Not provided")} />
+    </div>}
     {isFinanceApprovalPage && <p className="text-xs text-muted-foreground">{financeApprovalNotice(module.href, row.raw)}</p>}
     {module.href==="/finance/billing-invoices"&&typeof row.raw?.shipment_id==="string"&&row.raw.shipment_id&&typeof row.raw.client_id==="string"&&row.raw.client_id&&<CreditReceiptPanel key={row.id} invoiceId={row.id} clientId={row.raw.client_id} clientLabel={clientName(row.raw.client_id,clients)} shipmentId={row.raw.shipment_id} onSettled={onRefresh}/>}
     {isShipment && onEdit ? <button onClick={() => onEdit(row)} className="h-9 w-full rounded-lg bg-primary text-xs font-semibold text-primary-foreground">Edit shipment details</button> : canAct ? <button disabled={(isPickup && !assigneeId) || (isTicket && action.startsWith("Assign ticket:") === false && ["resolved", "closed"].includes(row.status.toLowerCase()))} onClick={() => onAction(action, row.id)} className="h-9 w-full rounded-lg bg-primary text-xs font-semibold text-primary-foreground disabled:cursor-not-allowed disabled:opacity-50">{actionLabel}</button> : <p className="text-xs text-muted-foreground">{module.capabilities.slice(0, 2).join(" · ")}</p>}</div>;
@@ -927,7 +996,7 @@ function CourierAccessTable({ rows, loading, error, actionInFlight, onToggle, on
   </section>;
 }
 
-function ActionModal({ module, open, action, form, setValue, onClose, onSubmit, clients, employees, courierOptions }: { module: Props["module"]; open: boolean; action: string | null; form: Record<string, string>; setValue(key: string, value: string): void; onClose(): void; onSubmit(): void; clients: { id: string; name: string; code?: string }[]; employees: { id: string; name: string }[]; courierOptions: string[] }) {
+function ActionModal({ notice, saving, module, open, action, form, setValue, onClose, onSubmit, clients, employees, courierOptions }: { notice?: string | null; saving?: boolean; module: Props["module"]; open: boolean; action: string | null; form: Record<string, string>; setValue(key: string, value: string): void; onClose(): void; onSubmit(): void; clients: { id: string; name: string; code?: string }[]; employees: { id: string; name: string }[]; courierOptions: string[] }) {
   const href = module.href;
   useEffect(() => {
     if (!open || href !== "/integrations/couriers" || !action?.startsWith("Manage client") || !form.accountId || !form.client) return;
@@ -963,12 +1032,12 @@ function ActionModal({ module, open, action, form, setValue, onClose, onSubmit, 
       { key: "client", label: "Client binding (optional)", options: clients.map((item) => item.id) },
       { key: "capabilities", label: "Capabilities" },
     ];
-    return <Modal open={open} onClose={onClose} title={action ?? "Courier account"} description="This action is persisted through the authenticated production API." size="lg"><div className="grid gap-4 sm:grid-cols-2">{providerFields.map((field) => <Field key={field.key} label={field.label}>{field.options ? <Dropdown label={field.label} value={form[field.key] ?? ""} onChange={(value) => setValue(field.key, value)} options={field.options.map((option) => ({ value: option, label: field.key === "client" ? clientName(option, clients) : option }))} /> : <input type="text" value={form[field.key] ?? ""} onChange={(event) => setValue(field.key, event.target.value)} className={inputClass} placeholder={field.label} />}</Field>)}</div><div className="mt-6 flex justify-end gap-2 border-t border-border/70 pt-4"><button onClick={onClose} className="h-9 rounded-lg border border-border px-3 text-xs font-semibold">Cancel</button><button onClick={onSubmit} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground"><Check className="size-3.5" />Save to production</button></div></Modal>;
+    return <Modal open={open} onClose={onClose} title={action ?? "Courier account"} description="This action is persisted through the authenticated production API." size="lg"><div className="grid gap-4 sm:grid-cols-2">{providerFields.map((field) => <Field key={field.key} label={field.label}>{field.options ? <Dropdown label={field.label} value={form[field.key] ?? ""} onChange={(value) => setValue(field.key, value)} options={field.options.map((option) => ({ value: option, label: field.key === "client" ? clientName(option, clients) : option }))} /> : <input type="text" value={form[field.key] ?? ""} onChange={(event) => setValue(field.key, event.target.value)} className={inputClass} placeholder={field.label} />}</Field>)}</div><div className="mt-6 flex justify-end gap-2 border-t border-border/70 pt-4"><button disabled={saving} onClick={onClose} className="h-9 rounded-lg border border-border px-3 text-xs font-semibold">Cancel</button><button disabled={saving} onClick={onSubmit} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground"><Check className="size-3.5" />Save to production</button></div></Modal>;
   }
   const availableCouriers = courierOptions.length ? courierOptions : ["Dispatch pending"];
   if (href === "/operations/pickups") {
     return null;
   }
-  const fields: { key: string; label: string; type?: "text" | "date"; options?: string[] }[] = href === "/tasks" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "title", label: "Task title" }, { key: "description", label: "Description" }, { key: "priority", label: "Priority", options: ["Low", "Medium", "High", "Urgent"] }, { key: "dueAt", label: "Due date", type: "date" }, { key: "assignee", label: "Assignee", options: employees.map((item) => item.id) }] : href === "/operations/exceptions" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference" }, { key: "category", label: "Category" }, { key: "title", label: "Exception title" }, { key: "severity", label: "Severity", options: ["low", "medium", "high", "critical"] }, { key: "assignee", label: "Assignee", options: employees.map((item) => item.id) }, { key: "details", label: "Details" }] : href === "/operations/pickups" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference" }, { key: "date", label: "Pickup date", type: "date" }, { key: "window", label: "Pickup window" }, { key: "location", label: "Pickup location" }, { key: "notes", label: "Notes" }] : href === "/operations/returns" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference" }, { key: "reason", label: "Return reason" }] : href === "/operations/bookings" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "consignor", label: "Consignor name" }, { key: "consignorAddress", label: "Consignor complete address" }, { key: "consignorCity", label: "Consignor city" }, { key: "consignorState", label: "Consignor state" }, { key: "consignorPincode", label: "Consignor pincode" }, { key: "consignorPhone", label: "Consignor phone" }, { key: "consignee", label: "Consignee name" }, { key: "consigneeAddress", label: "Consignee complete address" }, { key: "consigneeCity", label: "Consignee city" }, { key: "consigneeState", label: "Consignee state" }, { key: "consigneePincode", label: "Consignee pincode" }, { key: "consigneePhone", label: "Consignee phone" }, { key: "origin", label: "Origin city" }, { key: "destination", label: "Destination city" }, { key: "weight", label: "Weight (kg)" }, { key: "pieces", label: "Pieces" }, { key: "courier", label: "Courier", options: availableCouriers }, { key: "paymentMode", label: "Payment mode", options: ["Prepaid", "COD"] }, { key: "codAmount", label: "COD amount" }] : href === "/support/tickets" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference (optional)" }, { key: "subject", label: "Subject" }, { key: "priority", label: "Priority", options: ["Urgent", "High", "Normal"] }, { key: "message", label: "Initial message" }] : href === "/clients" || href === "/clients/onboarding" ? [{ key: "name", label: "Client name" }, { key: "clientCode", label: "Client code (optional)" }, { key: "city", label: "City" }, { key: "assignee", label: "Responsible employee", options: employees.map((item) => item.id) }] : href === "/departments" ? [{ key: "name", label: "Department name" }, { key: "manager", label: "Manager", options: employees.map((item) => item.id) }, { key: "capacity", label: "Capacity %" }] : href.includes("finance") ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "amount", label: "Amount" }, { key: "direction", label: "Direction", options: ["Debit", "Credit"] }, { key: "reason", label: "Reason" }] : href === "/insights/reports" ? [{ key: "name", label: "Report name" }, { key: "dateFrom", label: "From", type: "date" }, { key: "dateTo", label: "To", type: "date" }] : href === "/system/settings" ? [{ key: "timezone", label: "Timezone", options: ["Asia/Kolkata", "UTC", "Asia/Dubai"] }, { key: "retention", label: "Shipment retention", options: ["30 days", "90 days", "365 days"] }, { key: "courier", label: "Default courier", options: availableCouriers }, { key: "walletApproval", label: "Wallet approval", options: ["true", "false"] }, { key: "alerts", label: "Operational alerts", options: ["true", "false"] }] : href.includes("workflow-rules") || href.includes("notification-rules") ? [{ key: "name", label: "Rule name" }, { key: "trigger", label: "Trigger" }, { key: "condition", label: "Condition" }, { key: "action", label: "Action" }] : href.includes("api-webhooks") ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "name", label: "Credential name" }, { key: "environment", label: "Environment", options: ["live", "test"] }, { key: "expiresAt", label: "Expiry (optional)", type: "date" }, { key: "scope", label: "Scopes (comma-separated)" }] : [{ key: "name", label: `${action ?? "Record"} name` }, { key: "notes", label: "Notes" }];
-  return <Modal open={open} onClose={onClose} title={action ?? "Workspace action"} description="This action is persisted through the authenticated production API." size="lg"><div className="grid gap-4 sm:grid-cols-2">{fields.map((field) => <Field key={field.key} label={field.label}>{field.options ? <Dropdown label={field.label} value={form[field.key] ?? ""} onChange={(value) => setValue(field.key, value)} options={field.options.map((option) => ({ value: option, label: field.key === "client" ? clientName(option, clients) : field.key === "assignee" ? employeeName(option, employees) : option }))} /> : <input type={field.type ?? "text"} value={form[field.key] ?? ""} onChange={(event) => setValue(field.key, event.target.value)} className={inputClass} placeholder={field.label} />}</Field>)}</div><div className="mt-6 flex justify-end gap-2 border-t border-border/70 pt-4"><button onClick={onClose} className="h-9 rounded-lg border border-border px-3 text-xs font-semibold">Cancel</button><button onClick={onSubmit} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground"><Check className="size-3.5" />Save to production</button></div></Modal>;
+  const fields: { key: string; label: string; type?: "text" | "date"; options?: string[] }[] = href === "/tasks" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "title", label: "Task title" }, { key: "description", label: "Description" }, { key: "priority", label: "Priority", options: ["Low", "Medium", "High", "Urgent"] }, { key: "dueAt", label: "Due date", type: "date" }, { key: "assignee", label: "Assignee", options: employees.map((item) => item.id) }] : href === "/operations/exceptions" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference" }, { key: "category", label: "Category" }, { key: "title", label: "Exception title" }, { key: "severity", label: "Severity", options: ["low", "medium", "high", "critical"] }, { key: "assignee", label: "Assignee", options: employees.map((item) => item.id) }, { key: "details", label: "Details" }] : href === "/operations/pickups" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference" }, { key: "date", label: "Pickup date", type: "date" }, { key: "window", label: "Pickup window" }, { key: "location", label: "Pickup location" }, { key: "notes", label: "Notes" }] : href === "/operations/returns" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference" }, { key: "reason", label: "Return reason" }] : href === "/operations/bookings" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "consignor", label: "Consignor name" }, { key: "consignorAddress", label: "Consignor complete address" }, { key: "consignorCity", label: "Consignor city" }, { key: "consignorState", label: "Consignor state" }, { key: "consignorPincode", label: "Consignor pincode" }, { key: "consignorPhone", label: "Consignor phone" }, { key: "consignee", label: "Consignee name" }, { key: "consigneeAddress", label: "Consignee complete address" }, { key: "consigneeCity", label: "Consignee city" }, { key: "consigneeState", label: "Consignee state" }, { key: "consigneePincode", label: "Consignee pincode" }, { key: "consigneePhone", label: "Consignee phone" }, { key: "origin", label: "Origin city" }, { key: "destination", label: "Destination city" }, { key: "weight", label: "Weight (kg)" }, { key: "pieces", label: "Pieces" }, { key: "courier", label: "Courier", options: availableCouriers }, { key: "paymentMode", label: "Payment mode", options: ["Prepaid", "COD"] }, { key: "codAmount", label: "COD amount" }] : href === "/support/tickets" ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "shipment", label: "Shipment reference (optional)" }, { key: "subject", label: "Subject" }, { key: "priority", label: "Priority", options: ["Urgent", "High", "Normal"] }, { key: "message", label: "Initial message" }] : href === "/clients" || href === "/clients/onboarding" ? [{ key: "name", label: "Client name" }, { key: "clientCode", label: "Client code (optional)" }, { key: "city", label: "City" }, { key: "assignee", label: "Responsible employee", options: employees.map((item) => item.id) }] : href === "/departments" ? [{ key: "name", label: "Department name" }, { key: "manager", label: "Manager", options: employees.map((item) => item.id) }, { key: "capacity", label: "Capacity %" }] : href === "/finance/billing-invoices" ? [{ key: "client", label: "Client", options: clients.map(item => item.id) }, { key: "invoiceNumber", label: "Invoice number" }, { key: "amount", label: "Total amount (INR)" }, { key: "dueDate", label: "Due date (optional)", type: "date" }] : href.includes("finance") ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "amount", label: "Amount" }, { key: "direction", label: "Direction", options: ["Debit", "Credit"] }, { key: "reason", label: "Reason" }] : href === "/insights/reports" ? [{ key: "name", label: "Report name" }, { key: "dateFrom", label: "From", type: "date" }, { key: "dateTo", label: "To", type: "date" }] : href === "/system/settings" ? [{ key: "timezone", label: "Timezone", options: ["Asia/Kolkata", "UTC", "Asia/Dubai"] }, { key: "retention", label: "Shipment retention", options: ["30 days", "90 days", "365 days"] }, { key: "courier", label: "Default courier", options: availableCouriers }, { key: "walletApproval", label: "Wallet approval", options: ["true", "false"] }, { key: "alerts", label: "Operational alerts", options: ["true", "false"] }] : href.includes("workflow-rules") || href.includes("notification-rules") ? [{ key: "name", label: "Rule name" }, { key: "trigger", label: "Trigger" }, { key: "condition", label: "Condition" }, { key: "action", label: "Action" }] : href.includes("api-webhooks") ? [{ key: "client", label: "Client", options: clients.map((item) => item.id) }, { key: "name", label: "Credential name" }, { key: "environment", label: "Environment", options: ["live", "test"] }, { key: "expiresAt", label: "Expiry (optional)", type: "date" }, { key: "scope", label: "Scopes (comma-separated)" }] : [{ key: "name", label: `${action ?? "Record"} name` }, { key: "notes", label: "Notes" }];
+  return <Modal open={open} onClose={() => { if (!saving) onClose(); }} title={action ?? "Workspace action"} description={href === "/finance/billing-invoices" ? "Creates a pending manual invoice. This does not debit a wallet or record payment." : "This action is persisted through the authenticated production API."} size="lg">{notice && <p role="alert" className="mb-3 text-sm text-destructive">{notice}</p>}<div className="grid gap-4 sm:grid-cols-2">{fields.map((field) => <Field key={field.key} label={field.label}>{field.options ? <Dropdown label={field.label} value={form[field.key] ?? ""} onChange={(value) => setValue(field.key, value)} options={field.options.map((option) => ({ value: option, label: field.key === "client" ? clientName(option, clients) : field.key === "assignee" ? employeeName(option, employees) : option }))} /> : <input type={field.type ?? "text"} value={form[field.key] ?? ""} onChange={(event) => setValue(field.key, event.target.value)} className={inputClass} placeholder={field.label} />}</Field>)}</div><div className="mt-6 flex justify-end gap-2 border-t border-border/70 pt-4"><button disabled={saving} onClick={onClose} className="h-9 rounded-lg border border-border px-3 text-xs font-semibold">Cancel</button><button disabled={saving} onClick={onSubmit} className="inline-flex h-9 items-center gap-2 rounded-lg bg-primary px-3 text-xs font-semibold text-primary-foreground"><Check className="size-3.5" />Save to production</button></div></Modal>;
 }

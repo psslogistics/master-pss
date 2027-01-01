@@ -49,7 +49,7 @@ const mocks={
  "@/lib/client-identity":identity,"@/lib/ticket-thread":tickets,"@/lib/ticket-sla":sla,"@/lib/csv":csv,"@/lib/finance-approval":approval,
  "@/lib/utils":{cn},"@/lib/admin-domain":{isExplicitTestEmployee:()=>false},
  "@/components/admin/admin-provider":{useAdmin:()=>({clients,employees})},
- "@/components/admin/ui":ui,"@/components/ui/dropdown":{default:({label,value,onChange,options})=>h("select",{"aria-label":label,value,onChange:e=>onChange(e.target.value)},h("option",{value:""},"All"),...options.map(v=>h("option",{key:v,value:v},v)))},
+ "@/components/admin/ui":ui,"@/components/ui/dropdown":{default:({label,value,onChange,options})=>h("select",{"aria-label":label,value,onChange:e=>onChange(e.target.value)},h("option",{value:""},"All"),...options.map(v=>h("option",{key:v.value??v,value:v.value??v},v.label??v)))},
  "@/lib/pss-api":{pssApi,getPssActor:async()=>{actorReads++;return actor}},
  "next/link":{default:({children,...props})=>h("a",props,children)},
  "next/navigation":{useRouter:()=>({push(){},replace(){}}),useSearchParams:()=>fakeSearch},
@@ -151,3 +151,99 @@ assert.match(body(),/Synthetic A reply 501/);
 assert.equal(posts.length,2,"Lifecycle reads must never transmit a write");
 await action(()=>strictRoot.unmount());
 console.log("PASS StrictMode mount cancellation, single lookup, stale ticket resolution and no mutations");
+const invoices = [
+  {id:"inv-a",invoice_number:"PSS-A",client_id:"client-a",amount:813.13,status:"pending",shipment_id:null,paid_at:null,due_date:"2027-01-15",line_items:[{label:"Docket",amount:75}]},
+  {id:"inv-b",invoice_number:"PSS-B",client_id:"client-b",shipment_id:"ship-b",lr_number:"LR-B",amount:1400,status:"pending",paid_at:null,chargeable_weight_kg:20}
+];
+const requests=[];
+mocks["@/lib/pss-api"].pssApi=async(path,init={})=>{
+  const url = new URL(path,"http://mock.invalid");
+  assert.equal(url.pathname,"/v1/billing");
+  if (!init.method) {
+    const offset=Number(url.searchParams.get("offset"));
+    return {data:invoices.slice(offset,offset+1),pagination:{total:invoices.length,next_offset:offset+1,has_more:offset+1<invoices.length}};
+  }
+  assert.equal(init.method,"POST");
+  requests.push(init);
+  if (requests.length===1) throw Error("Timeout");
+  const row={id:"inv-c", ...JSON.parse(init.body),status:"pending",shipment_id:null,paid_at:null};
+  invoices.unshift(row);
+  return {data:row};
+};
+const financeRoot=createRoot(document.getElementById("root"));
+await action(()=>financeRoot.render(h(Page,{module:{...moduleInfo,href:"/finance/billing-invoices",label:"Billing & Invoices"}})));
+assert.match(body(),/PSS-A · ₹813.13/);
+assert.match(body(),/2027-01-15/);
+assert.match(body(),/Docket/);
+assert.ok(findButton("Approve finance record"));
+const search=document.querySelector('input[placeholder^="Search"]');
+await action(()=>input(search,"LR-B"));
+await action(()=>findButton("Load more finance records").click());
+assert.match(body(),/PSS-B · ₹1,400.00/);
+assert.equal(findButton("Approve finance record"),undefined);
+await action(()=>findButton("Create manual invoice").click());
+const field=label=>document.querySelector('input[placeholder="'+label+'"]');
+assert.ok(field("Invoice number"));
+assert.equal(document.querySelector('select[aria-label="Direction"]'),null);
+await action(()=>{
+ const client=document.querySelector('select[aria-label="Client"]');
+ client.value="client-a";client.dispatchEvent(new Event("change",{bubbles:true}));
+ input(field("Invoice number"),"qa-2027/03");
+ input(field("Total amount (INR)"),"123.451");
+ input(field("Due date (optional)"),"2027-01-20");
+});
+const save=()=>action(()=>findButton("Save to production").click());
+await save();
+assert.equal(requests.length,0);
+assert.match(document.querySelector('[role="alert"]').textContent,/decimal/);
+await action(()=>input(field("Total amount (INR)"),"123.45"));
+await save();
+assert.match(document.querySelector('[role="alert"]').textContent,/Timeout/);
+await save();
+assert.equal(requests.length,2);
+assert.ok(requests[0].headers["Idempotency-Key"]);
+assert.equal(requests[0].headers["Idempotency-Key"],requests[1].headers["Idempotency-Key"]);
+assert.deepEqual(JSON.parse(requests[1].body),{client_id:"client-a",amount:123.45,invoice_number:"QA-2027/03",due_date:"2027-01-20"});
+assert.match(body(),/QA-2027\/03 · ₹123.45/);
+assert.equal(field("Invoice number"),null);
+await action(()=>financeRoot.unmount());
+console.log("PASS Master invoice register, nested charges, filtered pagination, manual approval only, creation, precision, retry and refresh");
+
+const weightRoot=createRoot(document.getElementById("root"));
+let weightReads=0;
+mocks["@/lib/pss-api"].pssApi=async(path,init={})=>{
+  assert.equal(path,"/v1/weight-reconciliation");
+  assert.equal(init.method,undefined);
+  if(++weightReads>1)throw Error("Permission required");
+  return {data:[
+    {id:"w1",client_id:"client-a",shipment_id:"ship1",lr_number:"LR-001",initial_billable_weight_kg:20,billable_weight_kg:21.85,measured_weight_kg:null,status:"adjusted",ticket_id:"ticket123",ticket_status:"open",ticket_reason:"Scale mismatch",client_dispute_deadline_at:"2027-01-01 00:00:00"},
+    {id:"w2",client_id:"client-b",shipment_id:"ship2",master_awb:"AWB-002",initial_billable_weight_kg:24,billable_weight_kg:24,status:"pending"}
+  ]};
+};
+await action(()=>weightRoot.render(h(Page,{module:{...moduleInfo,href:"/finance/weight-reconciliation",label:"Weight Reconciliation"}})));
+assert.match(body(),/Scale mismatch/);
+assert.match(body(),/5:30:00/);
+assert.match(body(),/20 kg → 21.85 kg/);
+assert.match(body(),/MeasuredUnavailable/);
+assert.equal(findButton("Approve finance record"),undefined);
+await action(()=>input(document.querySelector('input[placeholder^="Search"]'),"AWB-002"));
+assert.match(body(),/24 kg/);
+assert.doesNotMatch(body(),/Scale mismatch/);
+await action(()=>findButton("Refresh weights").click());
+assert.match(body(),/Permission required/);
+assert.doesNotMatch(body(),/AWB-002/);
+await action(()=>weightRoot.unmount());
+console.log("PASS read-only reconciliation: LR/AWB search, ticket, UTC deadline in IST, missing weight, revoked access");
+const nav=await import("../lib/admin-navigation.ts");
+mocks["@/lib/admin-navigation"]=nav;
+mocks["@/components/admin/master-module-workspace"]={default:Page};
+mocks["next/navigation"]={notFound:()=>{throw Error("Route not found")}};
+const route=compile(await fs.readFile(new URL("../app/(admin)/[...module]/page.tsx",import.meta.url),"utf8")).default;
+for(const slug of ["weight-reconciliation","billing-invoices"]){
+ const view=await route({params:Promise.resolve({module:["finance",slug]})});
+ assert.equal(view.type,Page);
+ assert.equal(view.props.module.href,"/finance/"+slug);
+ assert.equal(view.props.module.requiredPermission,"billing.view");
+ assert.equal(view.props.module.status,"live");
+}
+console.log("PASS Finance navigation and registered catch-all routes use billing.view");
